@@ -1078,6 +1078,24 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
         self.inline(p, rels, &base_run, &mut field, &mut read, &mut runs, &None);
         self.fields = field;
         let id = self.new_id();
+        // Word can close a range after the paragraph mark with a sibling
+        // element. Keep that boundary at the end of the preceding paragraph.
+        let mut next_child = elements(p).count() as u32;
+        for marker in p.next_siblings().skip(1).filter(Node::is_element).take_while(|node| {
+            matches!(node.tag_name().name(), "commentRangeStart" | "commentRangeEnd")
+        }) {
+            let Some(comment_id) = wattr(marker, "id").and_then(|value| value.parse::<u32>().ok()) else { continue };
+            let kind = if marker.has_tag_name("commentRangeStart") {
+                FlowRunKind::CommentStart(comment_id)
+            } else {
+                FlowRunKind::CommentEnd(comment_id)
+            };
+            let style = self.styles.run_format(&base_run, None, &RunFormat::default()).style();
+            runs.push(FlowRun::new(kind, style));
+            read.atoms.push(AtomSource::Field { nodes: vec![vec![next_child]] });
+            next_child += 1;
+            self.sources.trailing_comment_marks.entry(id).or_default().push(crate::xml::element_path(marker));
+        }
         let subdoc = child(p, "subDoc").and_then(|sd| {
             let rid = rattr(sd, "id")?;
             let target = rels.get(rid).map(|r| r.target.clone()).unwrap_or_else(|| rid.to_string());
@@ -4706,6 +4724,40 @@ pub(crate) fn deobfuscate_font(data: &mut [u8], font_key: &str) -> bool {
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
+
+    #[test]
+    fn block_comment_end_stops_at_the_empty_paragraph() {
+        let source = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures/docx-form/k0086-word-made-styles.docx")).unwrap();
+        let mut package = ibis_ooxml::Package::open(source).unwrap();
+        package.set_bytes("word/document.xml", br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+          <w:p><w:commentRangeStart w:id="0"/></w:p>
+          <w:commentRangeEnd w:id="0"/>
+          <w:p><w:r><w:commentReference w:id="0"/></w:r></w:p>
+          <w:p><w:r><w:t>Chapter heading</w:t></w:r></w:p>
+        </w:body></w:document>"#.to_vec());
+        let data = package.save(ibis_ooxml::SaveOptions::default()).unwrap();
+        let opened = crate::open(data).unwrap();
+        let flow = opened.presentation.flow.as_ref().unwrap();
+        let paragraphs = ibis_doc_model::all_paragraphs(flow);
+        assert_eq!(paragraphs.len(), 3);
+        let [start, end, reference] = ibis_doc_model::comment_marks(flow, 0);
+        assert_eq!(start, Some(ibis_doc_model::FlowPos::new(paragraphs[0].id, 0)));
+        assert_eq!(end, Some(ibis_doc_model::FlowPos::new(paragraphs[0].id, 1)));
+        assert_eq!(reference, Some(ibis_doc_model::FlowPos::new(paragraphs[1].id, 0)));
+        assert_eq!(ibis_doc_model::comment_at_pos(flow, ibis_doc_model::FlowPos::new(paragraphs[2].id, 0)), None);
+
+        let mut document = ibis_doc_model::Document::new(opened.presentation.clone());
+        document.execute(vec![ibis_doc_model::Command::Flow(ibis_doc_model::FlowCommand::InsertText {
+            at: ibis_doc_model::FlowPos::new(paragraphs[2].id, 0),
+            text: "New ".into(),
+            format: None,
+        })]).unwrap();
+        let saved = opened.source.save(document.presentation(), crate::SaveOptions::default()).unwrap();
+        let reopened = crate::read_docx(&saved).unwrap().flow.unwrap();
+        assert_eq!(ibis_doc_model::comment_marks(&reopened, 0), [start, end, reference]);
+        let paragraphs = ibis_doc_model::all_paragraphs(&reopened);
+        assert!(matches!(&paragraphs[2].runs[0].kind, FlowRunKind::Text(text) if text.starts_with("New ")));
+    }
 
     #[test]
     fn drawing_canvas_reads_all_members() {

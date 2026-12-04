@@ -58,6 +58,8 @@ pub struct TableSource {
 pub struct SourceMap {
     pub paragraphs: HashMap<u32, ParaSource>,
     pub tables: HashMap<u32, TableSource>,
+    /// Part-relative paths of sibling comment marks owned by each paragraph.
+    pub trailing_comment_marks: HashMap<u32, Vec<Vec<u32>>>,
     /// The main part and the path of its `w:body`.
     pub body_part: String,
     pub body_path: Vec<u32>,
@@ -2414,6 +2416,19 @@ impl Writer<'_> {
                 && let Some(node) = self.doc.by_path(&source.path)
             {
                 self.nodes.insert(*id, node);
+            }
+        }
+        // Resolve all paths before moving any sibling marks. The reader
+        // mapped them to the paragraph's trailing atom positions.
+        let marks: Vec<_> = self.map.trailing_comment_marks.iter().filter_map(|(id, paths)| {
+            let paragraph = *self.nodes.get(id)?;
+            let nodes = paths.iter().filter_map(|path| self.doc.by_path(path)).collect::<Vec<_>>();
+            Some((paragraph, nodes))
+        }).collect();
+        for (paragraph, nodes) in marks {
+            for node in nodes {
+                let end = self.doc.children(paragraph).len();
+                self.doc.insert(paragraph, end, node);
             }
         }
     }
