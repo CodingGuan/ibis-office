@@ -1,4 +1,6 @@
 /target
+/output/
+/fonts/
 /www/pkg
 /www/assets
 /www/*.js
