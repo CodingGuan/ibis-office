@@ -6,7 +6,7 @@
 	url = https://github.com/ibisjp/gpui-base.git
 [submodule "forks/gpui-pre"]
 	path = forks/gpui-pre
-	url = https://github.com/ibisjp/gpui-pre.git
+	url = https://github.com/CodingGuan/gpui-pre.git
 [submodule "forks/gpui-pre-apple"]
 	path = forks/gpui-pre-apple
 	url = https://github.com/ibisjp/gpui-pre-apple.git
@@ -15,7 +15,7 @@
 	url = https://github.com/ibisjp/gpui-pre-macos.git
 [submodule "forks/gpui-pre-web"]
 	path = forks/gpui-pre-web
-	url = https://github.com/ibisjp/gpui-pre-web.git
+	url = https://github.com/CodingGuan/gpui-pre-web.git
 [submodule "forks/gpui-pre-windows"]
 	path = forks/gpui-pre-windows
 	url = https://github.com/ibisjp/gpui-pre-windows.git
