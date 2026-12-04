@@ -121,10 +121,10 @@ fn a_box_whisker_changes_display_and_quartile_settings_and_saves() {
     ibis_doc_model::chart_refresh::refresh_charts(&mut p);
 
     let made = chart_of(&p);
-    if let Some(ibis_doc_model::ChartEx::Box { mean_marker, mean_line, outliers, .. }) = &made.ex {
-        assert!(!*mean_marker);
-        assert!(*mean_line);
-        assert!(!*outliers);
+    if let Some(ibis_doc_model::ChartEx::Box { series }) = &made.ex {
+        assert!(!series[0].mean_marker);
+        assert!(series[0].mean_line);
+        assert!(!series[0].outliers);
     } else {
         panic!("expected ChartEx::Box");
     }
@@ -263,6 +263,7 @@ fn a_chart_ex_changes_title_and_legend_and_saves() {
         overlay: Some(false),
         layout: None,
         text: ChartText { size: 900, ..ChartText::default() },
+        use_series_names: false,
         hidden: Vec::new(),
     });
     with_chart(&mut p, changed);

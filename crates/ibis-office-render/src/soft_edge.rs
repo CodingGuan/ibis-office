@@ -624,7 +624,7 @@ pub(crate) fn paint_shape(window: &mut Window, layers: &[Layer], rad: f32, scale
 }
 
 /// The shadow of the faded shape: the union of the layers' coverage with the soft edge's mask applied, blurred and painted in the shadow's colour.
-fn paint_shadow(window: &mut Window, layers: &[Layer], rad: f32, scale_factor: f32, shadow: Shadow) {
+pub(crate) fn paint_shadow(window: &mut Window, layers: &[Layer], rad: f32, scale_factor: f32, shadow: Shadow) {
     let sigma = shadow.sigma.max(0.0);
     let Some(Grid { left, top, pitch, cols, rows }) = grid_of(layers, scale_factor, 3.0 * sigma) else {
         return;

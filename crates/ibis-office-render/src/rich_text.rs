@@ -1507,27 +1507,7 @@ impl Element for RichParagraphElement {
                     // glyph: DrawingML's centred outline adds half its width. A radius is not clamped by the font size.
                     let (spread, sigma) = crate::shape_view::glow_spread_blur(radius * text_glow_scale(size_pt));
                     let grow = spread + piece.outline.map_or(0., |(_, width)| width * 0.5);
-                    let mut outlines: Vec<crate::blur_shadow::Polygons> = Vec::new();
-                    let mut readable = true;
-                    'glow_glyphs: for run in &shaped.runs {
-                        let Some((data, index)) = window.text_system().font_data(run.font_id) else { readable = false; break };
-                        for glyph in &run.glyphs {
-                            let before = text[..glyph.index.min(text.len())].chars().count() as f32;
-                            let (gx, gy) = (x + f32::from(glyph.position.x) + (piece.spacing_px() + extra) * before, y + f32::from(glyph.position.y));
-                            let Some(polygons) = crate::glyph_outline::glyph_polygons(&data, index, glyph.id.0, piece.size) else { readable = false; break 'glow_glyphs };
-                            let polygons = slanted_if_synthetic(polygons, window.text_system().synthetic_style(run.font_id).1);
-                            let polygons: crate::blur_shadow::Polygons = polygons.into_iter().map(|p| p.into_iter().map(|(a, b)| (gx + a, gy + b)).collect()).collect();
-                            if grow > 0.0 {
-                                for contour in &polygons {
-                                    outlines.extend(crate::blur_shadow::round_grow(contour, grow));
-                                }
-                            }
-                            outlines.push(polygons);
-                        }
-                    }
-                    if readable && !outlines.is_empty() {
-                        crate::blur_shadow::paint(window, &outlines, sigma, color);
-                    } else if !readable {
+                    if !paint_line_glow(window, &shaped, (x, y), piece.spacing_px() + extra, (grow, sigma), color) {
                         // The glyphs' outlines cannot be read: the web build draws the text the bundled fonts lack (Japanese) with the
                         // browser's fonts (#129). The browser draws the text into memory (`browser_raster`), grown by the same `grow` (a round
                         // stroke), and the coverage it reads back is blurred and painted as the outlines' is (`blur_shadow::paint_mask`).
@@ -1898,6 +1878,43 @@ fn paint_turned(shaped: &ShapedLine, text: &str, chars: &[Char], piece: &Piece, 
             window.paint_path(path, color);
         }
     }
+}
+
+/// Paint one blurred mask around the glyph outlines at the given baseline.
+/// Returns false when a font's outlines are unavailable.
+pub(crate) fn paint_line_glow(
+    window: &mut Window,
+    shaped: &ShapedLine,
+    (x, y): (f32, f32),
+    spacing: f32,
+    (grow, sigma): (f32, f32),
+    color: Hsla,
+) -> bool {
+    let mut outlines = Vec::new();
+    for run in &shaped.runs {
+        let Some((data, index)) = window.text_system().font_data(run.font_id) else { return false };
+        let italic = window.text_system().synthetic_style(run.font_id).1;
+        for glyph in &run.glyphs {
+            let Some(polygons) = crate::glyph_outline::glyph_polygons(&data, index, glyph.id.0, shaped.font_size.into()) else { return false };
+            let before = shaped.text[..glyph.index.min(shaped.text.len())].chars().count() as f32;
+            let gx = x + f32::from(glyph.position.x) + spacing * before;
+            let gy = y + f32::from(glyph.position.y);
+            let polygons = slanted_if_synthetic(polygons, italic);
+            let polygons: crate::blur_shadow::Polygons = polygons.into_iter()
+                .map(|p| p.into_iter().map(|(a, b)| (gx + a, gy + b)).collect())
+                .collect();
+            if grow > 0.0 {
+                for contour in &polygons {
+                    outlines.extend(crate::blur_shadow::round_grow(contour, grow));
+                }
+            }
+            outlines.push(polygons);
+        }
+    }
+    if !outlines.is_empty() {
+        crate::blur_shadow::paint(window, &outlines, sigma, color);
+    }
+    true
 }
 
 /// A glyph's polygons (from its baseline, y down) slanted as the text system draws an italic asked of a font without one

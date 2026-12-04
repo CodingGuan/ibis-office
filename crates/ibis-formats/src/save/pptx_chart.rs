@@ -119,12 +119,18 @@ fn safe_label_pos_str(pos: ibis_doc_model::LabelPosition, chart_kind: &str) -> &
     }
 }
 
-/// A series' data labels (`c:dLbls`): taken out, position / values / categories / percent / series name updated,
-/// or written new.
-pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibis_doc_model::DataLabels>, new: Option<&ibis_doc_model::DataLabels>) -> Result<(), Error> {
-    let existing = doc.child(ser, "dLbls");
-    let prefix = doc.name(ser).split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
-    let chart_kind = doc.parent(ser).map(|p| doc.local_name(p).to_string()).unwrap_or_default();
+const LABEL_ELEMENTS: &[&str] = &[
+    "dLbl", "delete", "numFmt", "spPr", "txPr", "dLblPos", "showLegendKey",
+    "showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize",
+    "separator", "showLeaderLines", "leaderLines", "extLst",
+];
+
+/// Update data labels in their original series or chart element.
+pub(crate) fn write_labels(doc: &mut XmlDocument, owner: NodeId, _old: Option<&ibis_doc_model::DataLabels>, new: Option<&ibis_doc_model::DataLabels>) -> Result<(), Error> {
+    let existing = doc.child(owner, "dLbls");
+    let prefix = doc.name(owner).split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
+    let chart = if doc.local_name(owner) == "ser" { doc.parent(owner) } else { Some(owner) };
+    let chart_kind = chart.map(|p| doc.local_name(p).to_string()).unwrap_or_default();
     let Some(b) = new else {
         if let Some(d) = existing {
             doc.detach(d);
@@ -133,6 +139,9 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
     };
 
     if let Some(d) = existing {
+        if let Some(delete) = doc.child(d, "delete") {
+            doc.detach(delete);
+        }
         // In-place update of position and boolean visibility flags.
         match b.position {
             Some(pos) => {
@@ -140,12 +149,7 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
                 if let Some(p) = doc.child(d, "dLblPos") {
                     doc.set_attr(p, "val", pos_val);
                 } else {
-                    const AFTER_POS: &[&str] = &[
-                        "showLegendKey", "showVal", "showCatName", "showSerName", "showPercent",
-                        "showBubbleSize", "separator", "showLeaderLines", "leaderLines", "extLst",
-                    ];
-                    let at = doc.children(d).iter().position(|&c| doc.is_element(c) && AFTER_POS.contains(&doc.local_name(c))).unwrap_or(doc.children(d).len());
-                    let p = doc.insert_element(d, at, &format!("{prefix}dLblPos"));
+                    let p = super::pptx_chart_type::insert_ordered(doc, d, "dLblPos", LABEL_ELEMENTS);
                     doc.set_attr(p, "val", pos_val);
                 }
             }
@@ -178,7 +182,7 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
             if let Some(node) = doc.child(d, name) {
                 doc.set_attr(node, "val", if on { "1" } else { "0" });
             } else {
-                let node = doc.append_element(d, &format!("{prefix}{name}"));
+                let node = super::pptx_chart_type::insert_ordered(doc, d, name, LABEL_ELEMENTS);
                 doc.set_attr(node, "val", if on { "1" } else { "0" });
             }
         }
@@ -187,8 +191,8 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
 
     // New c:dLbls: insert before what follows it in series (CT_BarSer, CT_LineSer, CT_PieSer…).
     const AFTER: &[&str] = &["trendline", "errBars", "cat", "val", "xVal", "yVal", "smooth", "bubbleSize", "bubble3D", "shape", "extLst"];
-    let at = doc.children(ser).iter().position(|&c| doc.is_element(c) && AFTER.contains(&doc.local_name(c))).unwrap_or(doc.children(ser).len());
-    let labels = doc.insert_element(ser, at, &format!("{prefix}dLbls"));
+    let at = doc.children(owner).iter().position(|&c| doc.is_element(c) && AFTER.contains(&doc.local_name(c))).unwrap_or(doc.children(owner).len());
+    let labels = doc.insert_element(owner, at, &format!("{prefix}dLbls"));
 
     if let Some(pos) = b.position {
         let p = doc.append_element(labels, &format!("{prefix}dLblPos"));
@@ -582,7 +586,6 @@ pub(crate) fn write_plot_background(doc: &mut XmlDocument, plot: NodeId, fill: &
 /// Write the changes from `old` to `new` into the chart part `part`;
 /// returns the cells of its data that changed.
 pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &Chart) -> Result<Vec<CellChange>, Error> {
-    // Only data and the title's text change here.
     let refuse = |_tag: &str| unsupported("このグラフの変更（データ・タイトルの文字のほか）");
     if old.groups.len() != new.groups.len() {
         return Err(refuse("group_count"));
@@ -606,12 +609,17 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
     if group_nodes.len() != old.groups.len() {
         return Err(refuse("group_nodes_count"));
     }
+    let old_view = old.groups.iter().find_map(|g| g.three_d);
+    let new_view = new.groups.iter().find_map(|g| g.three_d);
+    super::pptx_chart_type::write_view3d(doc, chart, old_view, new_view);
     let mut retyped = false;
     for ((node, a), b) in group_nodes.into_iter().zip(&old.groups).zip(&new.groups) {
         // グラフの種類の変更: the one group of the chart turned into another
         // bar, line or area kind (or grouping).
         let converted;
-        let a = if (a.kind != b.kind || a.grouping != b.grouping || a.three_d != b.three_d) && old.groups.len() == 1 {
+        let type_changed = a.kind != b.kind || a.grouping != b.grouping
+            || a.three_d.map(|v| v.series_in_depth) != b.three_d.map(|v| v.series_in_depth);
+        let a = if type_changed && old.groups.len() == 1 {
             super::pptx_chart_type::convert_group(doc, plot, node, a, b)?;
             retyped = true;
             converted = ibis_doc_model::ChartGroup { kind: b.kind, grouping: b.grouping, three_d: b.three_d, ..a.clone() };
@@ -619,8 +627,11 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
         } else {
             a
         };
-        // The group's own settings (its kind, grouping, axes, …) stay.
-        if a.series.len() != b.series.len() || (ibis_doc_model::ChartGroup { series: b.series.clone(), ..a.clone() }) != *b {
+        let three_d = match (a.three_d, new_view) {
+            (Some(before), Some(after)) => Some(ibis_doc_model::View3D { gap_depth: before.gap_depth, series_in_depth: before.series_in_depth, ..after }),
+            _ => a.three_d,
+        };
+        if a.series.len() != b.series.len() || (ibis_doc_model::ChartGroup { series: b.series.clone(), three_d, ..a.clone() }) != *b {
             return Err(refuse("group_settings"));
         }
         let sers: Vec<NodeId> = doc.elements(node).filter(|&n| doc.local_name(n) == "ser").collect();
@@ -664,7 +675,20 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
                 write_series_marker(doc, ser, if retyped && !b.kind.supports_markers() { None } else { t.marker.as_ref() }, &c_prefix, &a_prefix)?;
             }
             if s.labels != t.labels {
-                write_labels(doc, ser, s.labels.as_ref(), t.labels.as_ref())?;
+                let group_labels = old.word_layout && doc.local_name(node) == "pie3DChart" && doc.child(node, "dLbls").is_some();
+                match (group_labels, doc.child(ser, "dLbls"), t.labels.as_ref()) {
+                    (true, None, labels) => write_labels(doc, node, s.labels.as_ref(), labels)?,
+                    (true, Some(labels), None) => {
+                        // Removing the series block would reveal the chart's labels.
+                        let children: Vec<_> = doc.elements(labels).collect();
+                        for child in children {
+                            doc.detach(child);
+                        }
+                        let delete = super::pptx_chart_type::insert_ordered(doc, labels, "delete", LABEL_ELEMENTS);
+                        doc.set_attr(delete, "val", "1");
+                    }
+                    (_, _, labels) => write_labels(doc, ser, s.labels.as_ref(), labels)?,
+                }
             }
             if s.trendline != t.trendline {
                 write_trendline(doc, ser, t.trendline.as_ref())?;
@@ -952,6 +976,7 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
         style: old.style,
         axes: old.axes.clone(),
         plot_background: old.plot_background.clone(),
+        outer_shadow: old.outer_shadow,
         plot_border: old.plot_border.clone(),
         cell_refs: old.cell_refs.clone(),
         ..new.clone()

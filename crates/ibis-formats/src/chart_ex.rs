@@ -10,7 +10,7 @@
 //! axes, the legend, the title and the labels are drawn by the one code. The
 //! package keeps the original part; this only builds the model to draw.
 
-use ibis_doc_model::Chart;
+use ibis_doc_model::{BoxSeries, BoxStats, Chart, Fill, Number};
 use roxmltree::Node;
 
 use crate::theme::Colors;
@@ -88,19 +88,25 @@ fn is_japanese(texts: &[&str]) -> bool {
     texts.iter().any(|t| t.chars().any(|c| c as u32 >= 0x3040))
 }
 
-/// Read `space` (`cx:chartSpace`) as a chart; `None` for a kind not drawn yet.
-pub(crate) fn read(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
-    read_ex(space, colors, legacy_border)
+/// Generated labels use the object's language or the chart-space default.
+fn uses_simplified_chinese(text_owner: Node, chart: Node) -> bool {
+    [Some(text_owner), chart.parent()]
+        .into_iter()
+        .flatten()
+        .filter_map(|node| child(node, "txPr"))
+        .find_map(|text| text.descendants().find_map(|node| attr(node, "lang")))
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("zh-CN") || lang.eq_ignore_ascii_case("zh-Hans"))
 }
 
-fn read_ex(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
+/// Read `space` (`cx:chartSpace`) as a chart; `None` for a kind not drawn yet.
+pub(crate) fn read(space: Node, colors: &Colors, legacy_border: bool, word_layout: bool) -> Option<Chart> {
     let chart = child(space, "chart")?;
     let plot = child(chart, "plotArea")?;
     let region = child(plot, "plotAreaRegion")?;
     let series = child(region, "series")?;
     let data_id = child(series, "dataId").and_then(|d| attr(d, "val")).unwrap_or("0");
-    let data = child(space, "chartData")
-        .and_then(|d| children(d, "data").find(|n| attr(*n, "id") == Some(data_id)).or_else(|| child(d, "data")))?;
+    let data_sets = child(space, "chartData")?;
+    let data = children(data_sets, "data").find(|n| attr(*n, "id") == Some(data_id)).or_else(|| child(data_sets, "data"))?;
     let dims = dims(data);
     // A Pareto chart is columns with a `paretoLine` series beside them.
     let layout = if children(region, "series").any(|s| attr(s, "layoutId") == Some("paretoLine")) { "pareto" } else { attr(series, "layoutId")? };
@@ -108,8 +114,8 @@ fn read_ex(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
     let mut ex = None;
     let xml = match layout {
         "boxWhisker" => {
-            let (xml, boxes, flags) = box_whisker(chart, plot, series, &dims)?;
-            ex = Some(ibis_doc_model::ChartEx::Box { boxes, fill: ibis_doc_model::Fill::Solid(own_color(series, colors).unwrap_or_else(|| colors.named("accent1"))), mean_marker: flags.0, mean_line: flags.1, outliers: flags.2 });
+            let (xml, series) = box_whisker(chart, plot, region, data_sets, dims.iter().find(|dim| dim.kind == "val").and_then(|dim| dim.format.as_deref()).unwrap_or("General"), colors)?;
+            ex = Some(ibis_doc_model::ChartEx::Box { series });
             xml
         }
         "treemap" | "sunburst" => {
@@ -129,6 +135,12 @@ fn read_ex(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
     if ex.is_some() {
         let doc = roxmltree::Document::parse(&xml).ok()?;
         let mut chart = crate::chart::read_in(doc.root_element(), colors, legacy_border)?;
+        if word_layout && layout == "boxWhisker"
+            && let Some(axis) = chart.axes.iter_mut().find(|axis| axis.kind == ibis_doc_model::AxisKind::Category)
+        {
+            // WPS places the category axis beneath the boxes, even when the value range includes zero.
+            axis.crosses = Some(ibis_doc_model::AxisCrosses::Minimum);
+        }
         chart.ex = ex;
         chart.ex_format = Some(read_format(plot, region, series, layout, &dims, colors));
         apply_outer_appearance(&mut chart,space,colors);
@@ -137,7 +149,7 @@ fn read_ex(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
     let mut links = Vec::new();
     let xml = match layout {
         "waterfall" => {
-            let (xml, found) = waterfall(space, chart, plot, series, &dims)?;
+            let (xml, found) = waterfall(chart, plot, series, &dims)?;
             links = found;
             xml
         }
@@ -154,7 +166,7 @@ fn read_ex(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
         }
     }
     // Read as an old kind of chart, but a new one's (drawn with its padding).
-    chart.ex = Some(ibis_doc_model::ChartEx::Synthesized { links });
+    chart.ex = Some(if layout == "funnel" { ibis_doc_model::ChartEx::Funnel } else { ibis_doc_model::ChartEx::Synthesized { links } });
     chart.ex_format = Some(read_format(plot, region, series, layout, &dims, colors));
     apply_outer_appearance(&mut chart,space,colors);
     Some(chart)
@@ -226,7 +238,13 @@ fn title_xml(chart: Node) -> String {
         Some(text) => format!("<c:title>{text}{tx_pr}<c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>"),
         // A title Excel was asked for but not given a text shows its placeholder (the series' name is not used).
         None => {
-            let placeholder = if crate::english_names() { "Chart Title" } else { "グラフ タイトル" };
+            let placeholder = if uses_simplified_chinese(title, chart) {
+                "图表标题"
+            } else if crate::english_names() {
+                "Chart Title"
+            } else {
+                "グラフ タイトル"
+            };
             format!("<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r>{run_pr}<a:t>{placeholder}</a:t></a:r></a:p></c:rich></c:tx>{tx_pr}<c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>")
         }
     }
@@ -325,7 +343,7 @@ fn ser_xml(idx: usize, name: &str, fill: &str, values: &[Option<f64>], format: &
 
 type Links = Vec<(usize, ibis_doc_model::Number, usize, ibis_doc_model::Number)>;
 
-fn waterfall(space: Node, chart: Node, plot: Node, series: Node, dims: &[Dim]) -> Option<(String, Links)> {
+fn waterfall(chart: Node, plot: Node, series: Node, dims: &[Dim]) -> Option<(String, Links)> {
     let cat = dims.iter().find(|d| d.kind == "cat");
     let val = dims.iter().find(|d| d.kind == "val")?;
     let n = val.points.len().max(cat.map_or(0, |c| c.points.len()));
@@ -377,11 +395,15 @@ fn waterfall(space: Node, chart: Node, plot: Node, series: Node, dims: &[Dim]) -
         }
     }
 
-    let japanese = is_japanese(&categories.iter().map(String::as_str).collect::<Vec<_>>());
-    let (up_name, down_name, total_name) = if japanese { ("増加", "減少", "合計") } else { ("Increase", "Decrease", "Total") };
+    let (up_name, down_name, total_name) = if uses_simplified_chinese(child(chart, "legend").unwrap_or(chart), chart) {
+        ("增加", "减少", "汇总")
+    } else if is_japanese(&categories.iter().map(String::as_str).collect::<Vec<_>>()) {
+        ("増加", "減少", "合計")
+    } else {
+        ("Increase", "Decrease", "Total")
+    };
     let scheme = |name: &str| format!("<a:solidFill><a:schemeClr val=\"{name}\"/></a:solidFill>");
     let none = "<a:noFill/>".to_string();
-    let _ = space;
     // The values written on the bars: each point's own value.
     let label_node = child(series, "dataLabels");
     let label_format = label_node.and_then(|l| child(l, "numFmt")).and_then(|f| attr(f, "formatCode")).unwrap_or(format);
@@ -432,8 +454,8 @@ fn waterfall(space: Node, chart: Node, plot: Node, series: Node, dims: &[Dim]) -
     sers.push_str(&ser_xml(4, up_name, &up_fill, &up_neg, format, &categories, ""));
     sers.push_str(&ser_xml(5, down_name, &down_fill, &down_neg, format, &categories, ""));
 
-    // Connector lines: from the end of each bar to where the next one starts (a total starts at zero), drawn from the
-    // right edge of the one column to the left edge of the other.
+    // A connector joins the first column's end to the next column's visible
+    // edge. Totals connect at their value rather than the zero baseline.
     let connectors = child(series, "layoutPr").and_then(|l| child(l, "visibility")).and_then(|v| attr(v, "connectorLines")).is_none_or(|v| v == "1" || v == "true");
     let hidden = vec![0, 4, 5];
     let mut links: Links = Vec::new();
@@ -441,8 +463,7 @@ fn waterfall(space: Node, chart: Node, plot: Node, series: Node, dims: &[Dim]) -
         let points: Vec<usize> = (0..n).filter(|i| levels[*i].is_some()).collect();
         for pair in points.windows(2) {
             let (Some(from), Some(end)) = (levels[pair[0]], levels[pair[1]]) else { continue };
-            let to = if owner[pair[1]] == Some(2) { 0.0 } else { from };
-            let _ = end;
+            let to = if owner[pair[1]] == Some(2) { end } else { from };
             links.push((pair[0], ibis_doc_model::Number(from), pair[1], ibis_doc_model::Number(to)));
         }
     }
@@ -700,15 +721,10 @@ fn quartile(sorted: &[f64], p: f64, exclusive: bool) -> f64 {
     a + (b - a) * frac
 }
 
-/// 箱ひげ図: one box for each category (`cx:strDim`) of the values, with
-/// its quartiles, whiskers at the furthest value within 1.5 box heights,
-/// the mean, and what lies beyond the whiskers. The chart is read as clustered
-/// columns, invisible, that give the axes and the scale; the boxes are drawn
-/// over them (`ChartEx::Box`).
-fn box_whisker(chart: Node, plot: Node, series: Node, dims: &[Dim]) -> Option<(String, Vec<ibis_doc_model::BoxStats>, (bool, bool, bool))> {
-    use ibis_doc_model::{BoxStats, Number};
+/// Read the quartiles, whiskers, mean and outliers of each category in a series.
+fn box_statistics(series: Node, dims: &[Dim]) -> Vec<BoxStats> {
     let cat = dims.iter().find(|d| d.kind == "cat");
-    let val = dims.iter().find(|d| d.kind == "val")?;
+    let Some(val) = dims.iter().find(|d| d.kind == "val") else { return Vec::new() };
     let mut groups: Vec<(String, Vec<f64>)> = Vec::new();
     for (i, p) in val.points.iter().enumerate() {
         let Some(v) = p.as_deref().and_then(|t| t.trim().parse::<f64>().ok()) else { continue };
@@ -718,34 +734,74 @@ fn box_whisker(chart: Node, plot: Node, series: Node, dims: &[Dim]) -> Option<(S
             None => groups.push((name, vec![v])),
         }
     }
-    if groups.is_empty() {
-        return None;
-    }
     let layout = child(series, "layoutPr");
     let exclusive = layout.and_then(|l| child(l, "statistics")).and_then(|s| attr(s, "quartileMethod")) != Some("inclusive");
-    let flag = |name: &str, default: bool| layout.and_then(|l| child(l, "visibility")).and_then(|v| attr(v, name)).map_or(default, |v| v == "1" || v == "true");
-    let (mean_marker, mean_line, outliers) = (flag("meanMarker", true), flag("meanLine", false), flag("outliers", true));
     let mut boxes = Vec::new();
     for (name, mut list) in groups {
         list.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let (q1, median, q3) = (quartile(&list, 0.25, exclusive), quartile(&list, 0.5, exclusive), quartile(&list, 0.75, exclusive));
+        let q1 = quartile(&list, 0.25, exclusive);
+        let median = quartile(&list, 0.5, exclusive);
+        let q3 = quartile(&list, 0.75, exclusive);
         let spread = 1.5 * (q3 - q1);
-        let within: Vec<f64> = list.iter().copied().filter(|v| *v >= q1 - spread && *v <= q3 + spread).collect();
+        let is_outlier = |v: f64| v < q1 - spread || v > q3 + spread;
+        let within: Vec<f64> = list.iter().copied().filter(|v| !is_outlier(*v)).collect();
         let (low, high) = (within.first().copied().unwrap_or(q1), within.last().copied().unwrap_or(q3));
-        let out: Vec<Number> = list.iter().copied().filter(|v| *v < q1 - spread || *v > q3 + spread).map(Number).collect();
+        let out: Vec<Number> = list.iter().copied().filter(|v| is_outlier(*v)).map(Number).collect();
         let mean = list.iter().sum::<f64>() / list.len() as f64;
         boxes.push(BoxStats { name, q1: Number(q1), median: Number(median), q3: Number(q3), whisker_low: Number(low), whisker_high: Number(high), mean: Number(mean), outliers: out });
     }
-    let labels: Vec<String> = boxes.iter().map(|b| b.name.clone()).collect();
-    let tops: Vec<Option<f64>> = boxes.iter().map(|b| Some(b.outliers.iter().map(|o| o.0).fold(b.whisker_high.0, f64::max))).collect();
-    let bottoms: Vec<Option<f64>> = boxes.iter().map(|b| Some(b.outliers.iter().map(|o| o.0).fold(b.whisker_low.0, f64::min).min(0.0))).collect();
-    let format = val.format.as_deref().unwrap_or("General");
+    boxes
+}
+
+/// Invisible columns give the visible box series their common axes and scale.
+fn box_whisker(chart: Node, plot: Node, region: Node, data_sets: Node, format: &str, colors: &Colors) -> Option<(String, Vec<BoxSeries>)> {
+    let mut labels = Vec::new();
+    let mut label_indices = std::collections::HashMap::new();
+    let mut series = Vec::new();
+    for (index, source) in children(region, "series").filter(|s| attr(*s, "layoutId") == Some("boxWhisker")).enumerate() {
+        let data_id = child(source, "dataId").and_then(|node| attr(node, "val")).unwrap_or("0");
+        let data = children(data_sets, "data").find(|node| attr(*node, "id") == Some(data_id))
+            .or_else(|| if index == 0 { child(data_sets, "data") } else { None });
+        let Some(data) = data else { continue };
+        let mut boxes = vec![None; labels.len()];
+        for stats in box_statistics(source, &dims(data)) {
+            let category = *label_indices.entry(stats.name.clone()).or_insert_with(|| {
+                labels.push(stats.name.clone());
+                labels.len() - 1
+            });
+            boxes.resize_with(labels.len(), || None);
+            boxes[category] = Some(stats);
+        }
+        let visibility = child(source, "layoutPr").and_then(|layout| child(layout, "visibility"));
+        let flag = |name, default| visibility.and_then(|node| attr(node, name)).map_or(default, |value| matches!(value, "1" | "true"));
+        series.push(BoxSeries {
+            boxes,
+            fill: Fill::Solid(own_color(source, colors).unwrap_or_else(|| colors.named(&format!("accent{}", index % 6 + 1)))),
+            mean_marker: flag("meanMarker", true),
+            mean_line: flag("meanLine", false),
+            outliers: flag("outliers", true),
+        });
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    let mut tops = vec![None::<f64>; labels.len()];
+    let mut bottoms = vec![None::<f64>; labels.len()];
+    for series in &mut series {
+        series.boxes.resize_with(labels.len(), || None);
+        for (category, stats) in series.boxes.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))) {
+            let high = stats.outliers.iter().map(|o| o.0).fold(stats.whisker_high.0, f64::max);
+            let low = stats.outliers.iter().map(|o| o.0).fold(stats.whisker_low.0, f64::min).min(0.0);
+            tops[category] = Some(tops[category].map_or(high, |top| top.max(high)));
+            bottoms[category] = Some(bottoms[category].map_or(low, |bottom| bottom.min(low)));
+        }
+    }
     let none = "<a:noFill/>";
     let sers = format!("{}{}", ser_xml(0, "", none, &tops, format, &labels, ""), ser_xml(1, "", none, &bottoms, format, &labels, ""));
     let gap = gap_percent(plot, 1.0);
     let body = format!("<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>{sers}<c:gapWidth val=\"{gap}\"/><c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart>{}", axes_xml(plot, format));
     let xml = space_xml(&title_xml(chart), &body, &legend_xml(chart, &[0, 1]));
-    Some((xml, boxes, (mean_marker, mean_line, outliers)))
+    Some((xml, series))
 }
 
 /// The paths (outermost level first) and sizes of a hierarchy's leaves.
@@ -821,6 +877,22 @@ mod tests {
 
     const WATERFALL: &str = r#"<cx:chartSpace xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chartData><cx:data id="0"><cx:strDim type="cat"><cx:lvl ptCount="5"><cx:pt idx="0">Start</cx:pt><cx:pt idx="1">Up</cx:pt><cx:pt idx="2">Down</cx:pt><cx:pt idx="3">Across</cx:pt><cx:pt idx="4">End</cx:pt></cx:lvl></cx:strDim><cx:numDim type="val"><cx:lvl ptCount="5" formatCode="General"><cx:pt idx="0">100</cx:pt><cx:pt idx="1">40</cx:pt><cx:pt idx="2">-30</cx:pt><cx:pt idx="3">-130</cx:pt><cx:pt idx="4">-20</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="waterfall"><cx:dataId val="0"/><cx:layoutPr><cx:subtotals><cx:idx val="0"/><cx:idx val="4"/></cx:subtotals></cx:layoutPr></cx:series></cx:plotAreaRegion><cx:axis id="0"><cx:catScaling gapWidth="0.5"/></cx:axis><cx:axis id="1"><cx:valScaling/></cx:axis></cx:plotArea></cx:chart></cx:chartSpace>"#;
 
+    #[test]
+    fn word_chart_ex_draws_implicit_outline_and_respects_no_fill() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let doc = roxmltree::Document::parse(WATERFALL).unwrap();
+        let word = crate::chart::read_word(doc.root_element(), &colors).unwrap();
+        let border = word.border.unwrap();
+        assert_eq!(border.width, ibis_doc_model::Stroke::DEFAULT_WIDTH);
+        assert_eq!(border.color, ibis_doc_model::Color::opaque(ibis_doc_model::Rgb(0xd9d9d9)));
+
+        let xml = WATERFALL.replace("</cx:chartSpace>", "<cx:spPr><a:ln><a:noFill/></a:ln></cx:spPr></cx:chartSpace>");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let word = crate::chart::read_word(doc.root_element(), &colors).unwrap();
+        assert!(word.border.is_none());
+    }
+
     fn values(chart: &Chart, name: &str, which: usize) -> Vec<Option<f64>> {
         chart.groups[0].series.iter().filter(|s| s.name == name).nth(which).unwrap().values.iter().map(|v| v.map(|n| n.0)).collect()
     }
@@ -842,6 +914,8 @@ mod tests {
         assert_eq!(values(&chart, "Decrease", 1), vec![None, None, None, Some(-20.0), None]);
         assert_eq!(values(&chart, "Total", 0), vec![Some(100.0), None, None, None, Some(-20.0)]);
         assert_eq!(chart.legend.as_ref().map(|l| l.hidden.clone()), None);
+        let Some(ibis_doc_model::ChartEx::Synthesized { links }) = &chart.ex else { panic!("expected waterfall links") };
+        assert_eq!(links.last().copied(), Some((3, ibis_doc_model::Number(-20.0), 4, ibis_doc_model::Number(-20.0))));
     }
 
     fn read_series_values(xml: &str) -> Chart {
@@ -851,9 +925,68 @@ mod tests {
         crate::chart::read_in(doc.root_element(), &colors, false).unwrap()
     }
 
+    #[test]
+    fn wps_general_format_displays_the_number() {
+        let chart = read_series_values(&WATERFALL.replace("formatCode=\"General\"", "formatCode=\"G/通用格式\""));
+        let axis = chart.axes.iter().find(|axis| axis.kind == ibis_doc_model::AxisKind::Value).unwrap();
+        assert_eq!(ibis_doc_model::format_number(0.097, &axis.format), "0.097");
+        assert_eq!(ibis_doc_model::format_number(-40.0, &axis.format), "-40");
+    }
+
+    #[test]
+    fn waterfall_uses_source_language_for_generated_labels() {
+        let xml = WATERFALL
+            .replace("<cx:chart>", "<cx:chart><cx:title/><cx:legend/>")
+            .replace("Start", "类别1")
+            .replace("</cx:chartSpace>", r#"<cx:txPr><a:p><a:pPr><a:defRPr lang="zh-CN"/></a:pPr></a:p></cx:txPr></cx:chartSpace>"#);
+        let chart = read_series_values(&xml);
+        assert_eq!(chart.title.as_ref().map(|title| title.text.as_str()), Some("图表标题"));
+        assert_eq!(values(&chart, "增加", 0)[1], Some(40.0));
+        assert_eq!(values(&chart, "减少", 0)[2], Some(30.0));
+        assert_eq!(values(&chart, "汇总", 0)[0], Some(100.0));
+    }
+
     fn numeric_space(layout: &str, values: &[&str], binning: &str) -> String {
         let pts: String = values.iter().enumerate().map(|(i, v)| format!("<cx:pt idx=\"{i}\">{v}</cx:pt>")).collect();
         format!("<cx:chartSpace xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chartData><cx:data id=\"0\"><cx:numDim type=\"val\"><cx:lvl ptCount=\"{}\" formatCode=\"General\">{pts}</cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"{layout}\"><cx:dataId val=\"0\"/><cx:layoutPr>{binning}</cx:layoutPr></cx:series></cx:plotAreaRegion><cx:axis id=\"0\"><cx:catScaling gapWidth=\"0\"/></cx:axis><cx:axis id=\"1\"><cx:valScaling/></cx:axis></cx:plotArea></cx:chart></cx:chartSpace>", values.len())
+    }
+
+    #[test]
+    fn word_box_whisker_interpolates_quartiles_and_places_axis_at_the_bottom() {
+        for (values, method, expected) in [
+            (vec!["10", "15", "16", "16", "23", "41"], "exclusive", (13.75, 16.0, 27.5)),
+            (vec!["10", "15", "16", "16", "23", "41"], "inclusive", (15.25, 16.0, 21.25)),
+            (vec!["1", "2", "3", "4", "5"], "exclusive", (1.5, 3.0, 4.5)),
+            (vec!["1", "2", "3", "4", "5"], "inclusive", (2.0, 3.0, 4.0)),
+            (vec!["10"], "exclusive", (10.0, 10.0, 10.0)),
+        ] {
+            let xml = numeric_space("boxWhisker", &values, &format!(r#"<cx:statistics quartileMethod="{method}"/>"#));
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let theme = crate::theme::Theme::default();
+            let colors = Colors::new(&theme, None, &[]);
+            let chart = crate::chart::read_word(doc.root_element(), &colors).unwrap();
+            let Some(ibis_doc_model::ChartEx::Box { series }) = chart.ex else { panic!("expected box plot") };
+            let stats = series[0].boxes[0].as_ref().unwrap();
+            assert_eq!((stats.q1.0, stats.median.0, stats.q3.0), expected, "{method} {values:?}");
+            let category_axis = chart.axes.iter().find(|axis| axis.kind == ibis_doc_model::AxisKind::Category).unwrap();
+            assert_eq!(category_axis.crosses, Some(ibis_doc_model::AxisCrosses::Minimum));
+            if values.len() == 6 && method == "exclusive" {
+                assert_eq!(stats.whisker_high.0, 41.0);
+                assert!(stats.outliers.is_empty());
+            } else if values.len() == 6 {
+                assert_eq!(stats.whisker_high.0, 23.0);
+                assert_eq!(stats.outliers, vec![Number(41.0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn box_whisker_scales_axes_for_all_series() {
+        let xml = numeric_space("boxWhisker", &["1", "2", "3"], "")
+            .replace("</cx:chartData>", r#"<cx:data id="1"><cx:numDim type="val"><cx:lvl ptCount="3"><cx:pt idx="0">41</cx:pt><cx:pt idx="1">42</cx:pt><cx:pt idx="2">43</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData>"#)
+            .replace("</cx:plotAreaRegion>", r#"<cx:series layoutId="boxWhisker"><cx:dataId val="1"/></cx:series></cx:plotAreaRegion>"#);
+        let chart = read_series_values(&xml);
+        assert_eq!(chart.groups[0].series[0].values[0], Some(ibis_doc_model::Number(43.0)));
     }
 
     #[test]

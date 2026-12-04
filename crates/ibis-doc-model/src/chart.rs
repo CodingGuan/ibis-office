@@ -7,7 +7,8 @@
 //! a .pptx draws the way PowerPoint drew it: plot area and label positions
 //! are kept as the fractions of the chart frame that the file states.
 
-use crate::drawing::{Color, Fill, Stroke};
+use crate::drawing::{Color, Fill, Shadow, Stroke};
+use crate::text::Insets;
 
 /// A value in a chart. Compared by bits, so charts are `Eq` like the rest of
 /// the model (and a NaN equals itself).
@@ -45,6 +46,8 @@ pub struct ChartText {
     pub east_asian_font: Option<String>,
     /// Character spacing (`spc`), in hundredths of a point added after each character (negative packs them).
     pub spacing: i32,
+    /// The glyphs' glow colour and radius in EMU (`a:glow`).
+    pub glow: Option<(Color, i64)>,
 }
 
 impl ChartText {
@@ -62,7 +65,7 @@ impl ChartText {
 impl Default for ChartText {
     /// Office's default chart text: 10 pt, dark grey.
     fn default() -> Self {
-        Self { size: 1000, bold: false, color: Some(Color::opaque(crate::Rgb(0x595959))), font: None, east_asian_font: None, spacing: 0 }
+        Self { size: 1000, bold: false, color: Some(Color::opaque(crate::Rgb(0x595959))), font: None, east_asian_font: None, spacing: 0, glow: None }
     }
 }
 
@@ -205,8 +208,16 @@ pub struct PointLabel {
     /// Fixed text, with fields for the value and the like.
     pub text: Option<Vec<LabelPiece>>,
     pub style: Option<ChartText>,
+    /// Insets of the label's text box. `None` inherits the series label's insets.
+    pub insets: Option<Insets>,
+    /// Text wrapping. `None` inherits the series label's setting.
+    pub wrap: Option<bool>,
     pub fill: Option<Fill>,
     pub border: Option<Option<Stroke>>,
+    /// `None` inherits the series label's shadow. An empty effect list clears it.
+    pub outer_shadow: Option<Option<Shadow>>,
+    /// Soft-edge radius in EMU. An absent effect list inherits the series label's radius.
+    pub soft_edge: Option<Option<i64>>,
     pub position: Option<LabelPosition>,
 }
 
@@ -222,9 +233,22 @@ pub struct DataLabels {
     /// Number format code; `None` uses the series'.
     pub format: Option<String>,
     pub style: ChartText,
+    /// Insets of the labels' text boxes (`c:txPr/a:bodyPr`).
+    pub insets: Option<Insets>,
+    /// Whether the labels wrap their text (`c:txPr/a:bodyPr@wrap`).
+    pub wrap: Option<bool>,
     pub fill: Fill,
     pub border: Option<Stroke>,
+    pub rounded: bool,
+    pub outer_shadow: Option<Shadow>,
+    /// Soft-edge radius of the label box, in EMU.
+    pub soft_edge: Option<i64>,
     pub points: Vec<PointLabel>,
+}
+
+impl DataLabels {
+    /// The text box margins of an automatic Word data label, in EMU.
+    pub const WORD_DEFAULT_INSETS: Insets = Insets { left: 38_100, top: 19_050, right: 38_100, bottom: 19_050 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,10 +487,20 @@ pub struct Series {
     pub point_strokes: Vec<(usize, Option<Stroke>)>,
     /// How far a pie's slices are pulled out from the centre (`c:explosion` of the series), as a percentage of the radius.
     pub explosion: u32,
+    /// The shadow behind the series' marks (`a:outerShdw`).
+    pub outer_shadow: Option<Shadow>,
+    /// Outer shadows of formatted points (`c:dPt/c:spPr`); `None` means the point has no shadow.
+    pub point_outer_shadows: Vec<(usize, Option<Shadow>)>,
     /// A shadow inside the series' shapes (`a:innerShdw` of the series' `c:spPr`): the bars of a bar chart.
     pub inner_shadow: Option<crate::Shadow>,
+    /// The series' glow colour and radius in EMU (`a:glow`).
+    pub glow: Option<(Color, i64)>,
     /// The same for single slices (`c:explosion` of a `c:dPt`), overriding the series'.
     pub point_explosions: Vec<(usize, u32)>,
+    /// The material and contour of a 3D pie series (`c:spPr/a:sp3d`).
+    pub shape_3d: ChartShape3D,
+    /// 3D shape properties on individual pie slices.
+    pub point_shapes_3d: Vec<(usize, ChartShape3D)>,
     pub marker: Option<Marker>,
     pub labels: Option<DataLabels>,
     /// Trendline on this series (`c:trendline`).
@@ -487,6 +521,15 @@ pub struct Series {
     pub has_outline: bool,
 }
 
+/// The 3D shape properties used by the chart renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChartShape3D {
+    /// An explicit material, with `flat` disabling specular lighting.
+    pub flat_material: Option<bool>,
+    /// The contour width in EMU.
+    pub contour_width: i64,
+}
+
 /// Series of one chart type drawn against one pair of axes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChartGroup {
@@ -496,8 +539,7 @@ pub struct ChartGroup {
     pub series: Vec<Series>,
     /// Ids of the category and value axes, in the file's order.
     pub axes: Vec<u32>,
-    /// The 3-D view of a `bar3DChart`, `line3DChart`, `area3DChart` or `pie3DChart`
-    /// (`c:view3D` of the chart); `None` for a flat group.
+    /// The chart's 3-D view (`c:view3D`), when available for this group.
     pub three_d: Option<View3D>,
 }
 
@@ -505,10 +547,14 @@ pub struct ChartGroup {
 /// `height_percent` are percentages (`c:depthPercent`, `c:hPercent`; 100 and automatic by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View3D {
+    /// An imported Word pie has a 3-D chart type but no camera in the chart part.
+    pub implicit: bool,
     pub rot_x: i32,
     pub rot_y: i32,
     /// Right-angle axes (`c:rAngAx`): an oblique projection, the axes stay upright.
     pub right_angle_axes: bool,
+    /// Office Open XML's `c:perspective` camera field of view, in half-degrees.
+    pub perspective: Option<u8>,
     pub depth_percent: u32,
     /// `c:hPercent`: the box's height as a percentage of its base (`None`: automatic).
     pub height_percent: Option<u32>,
@@ -520,7 +566,7 @@ pub struct View3D {
 
 impl Default for View3D {
     fn default() -> Self {
-        Self { rot_x: 15, rot_y: 20, right_angle_axes: true, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 }
+        Self { implicit: false, rot_x: 15, rot_y: 20, right_angle_axes: true, perspective: None, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 }
     }
 }
 
@@ -657,6 +703,8 @@ pub struct Legend {
     pub overlay: Option<bool>,
     pub layout: Option<FractionRect>,
     pub text: ChartText,
+    /// List the series even when the chart would normally list its categories.
+    pub use_series_names: bool,
     /// Entries (series, or points of a pie) that are not listed.
     pub hidden: Vec<usize>,
 }
@@ -694,6 +742,17 @@ impl Default for ChartDataTable {
 }
 
 impl Chart {
+    /// A Word chart with at least one native three-dimensional chart group.
+    pub fn is_word_3d(&self) -> bool {
+        self.word_layout && self.groups.iter().any(|group| group.three_d.is_some())
+    }
+
+    /// A Word pie chart stored with the three-dimensional chart type.
+    pub fn is_word_3d_pie(&self) -> bool {
+        self.word_layout
+            && matches!(self.groups.as_slice(), [g] if matches!(g.kind, ChartType::Pie { .. }) && g.three_d.is_some())
+    }
+
     /// A chart with nothing in it: the placeholder a new chart is written with and read back from.
     pub fn empty() -> Self {
         Chart {
@@ -704,8 +763,10 @@ impl Chart {
             plot_area: None,
             background: crate::Fill::None,
             border: None,
+            outer_shadow: None,
             plot_background: crate::Fill::None,
             plot_border: None,
+            plot_outer_shadow: None,
             disp_blanks_as: None,
             plot_vis_only: true,
             data_table: None,
@@ -717,6 +778,7 @@ impl Chart {
             ex_format: None,
             excel_layout: false,
             word_layout: false,
+            word_3d_default_frame: false,
             cell_refs: Vec::new(),
             ex_source: None,
         }
@@ -733,9 +795,13 @@ pub struct Chart {
     pub plot_area: Option<FractionRect>,
     pub background: Fill,
     pub border: Option<Stroke>,
+    /// The chart area's drop shadow (`c:chartSpace/c:spPr/a:effectLst`).
+    pub outer_shadow: Option<crate::Shadow>,
     pub plot_background: Fill,
     /// The outline of the plot area (`c:plotArea/c:spPr/a:ln`); `None` draws none.
     pub plot_border: Option<Stroke>,
+    /// The plot area's drop shadow (`c:plotArea/c:spPr/a:effectLst`).
+    pub plot_outer_shadow: Option<crate::Shadow>,
     /// How blank cells are plotted (`c:dispBlanksAs`).
     pub disp_blanks_as: Option<DispBlanksAs>,
     /// Plot visible cells only (`c:plotVisOnly`). Defaults to true.
@@ -762,6 +828,8 @@ pub struct Chart {
     pub excel_layout: bool,
     /// A chart in a Word document: laid out as Word does (its automatic axis intervals are not yet measured and follow the earlier rule).
     pub word_layout: bool,
+    /// A Word 3-D chart whose chart area uses the default fill and outline (`c:spPr` is absent).
+    pub word_3d_default_frame: bool,
     /// The cells each series takes its name, categories and values from (`c:f`), for a chart of a worksheet: the chart
     /// follows them as the cells change. Empty where the chart holds its data itself.
     pub cell_refs: Vec<SeriesCells>,
@@ -887,6 +955,16 @@ pub struct BoxStats {
     pub outliers: Vec<Number>,
 }
 
+/// The boxes and display settings of one series. The boxes are indexed by category.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxSeries {
+    pub boxes: Vec<Option<BoxStats>>,
+    pub fill: Fill,
+    pub mean_marker: bool,
+    pub mean_line: bool,
+    pub outliers: bool,
+}
+
 /// A node of a treemap or sunburst: its name, its value (the sum of its
 /// children's for a parent) and the colour it is drawn in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -901,13 +979,15 @@ pub struct TreeNode {
 /// like (those are read as groups).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChartEx {
-    /// A chartEx kind drawn as columns or the like (waterfall, histogram, Pareto, funnel). `links`: a waterfall's
+    /// A chartEx kind drawn as columns or the like (waterfall, histogram, Pareto). `links`: a waterfall's
     /// connector lines, each from the right edge of one column to the left edge of another: (the first column's
     /// index, its level, the second's index, its level).
     Synthesized { links: Vec<(usize, Number, usize, Number)> },
+    /// A funnel whose centered bars are represented by an invisible spacer series and a visible series.
+    Funnel,
     /// 箱ひげ図: over the axes of one invisible group (which gives the scale
     /// and the categories).
-    Box { boxes: Vec<BoxStats>, fill: Fill, mean_marker: bool, mean_line: bool, outliers: bool },
+    Box { series: Vec<BoxSeries> },
     /// ツリーマップ. `overlapping`: a group's name is written over its first corner, on its members (no band of its
     /// own, as Excel's "overlapping" parent labels); `values`: the numbers are written after the names; `labels_at_end`:
     /// a member's name stands at the bottom of its rectangle, not the top.
@@ -1091,7 +1171,8 @@ struct DigitSection {
 
 fn parse_section(section: &str) -> ParsedSection {
     let text_at = section.contains('@');
-    let kind = if section.trim().is_empty() {
+    // WPS writes this localized General format in numeric chart caches.
+    let kind = if section.trim().is_empty() || section.trim().eq_ignore_ascii_case("G/通用格式") {
         SectionKind::General
     } else if is_date_format(section) {
         SectionKind::Date

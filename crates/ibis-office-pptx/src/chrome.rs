@@ -3490,7 +3490,7 @@ fn selected_chart_ex(editor: &SlideEditor) -> Option<(ExKind, ibis_doc_model::Ex
             let kind = match c.ex.as_ref()? {
                 ibis_doc_model::ChartEx::Box { .. } => ExKind::Box,
                 ibis_doc_model::ChartEx::Treemap { .. } | ibis_doc_model::ChartEx::Sunburst(_) => ExKind::Tree,
-                ibis_doc_model::ChartEx::Synthesized { .. } => ExKind::Columns { waterfall: format.fills.len() == 3, axis: c.axes.iter().any(|a| a.kind == ibis_doc_model::AxisKind::Value && !a.deleted) },
+                ibis_doc_model::ChartEx::Synthesized { .. } | ibis_doc_model::ChartEx::Funnel => ExKind::Columns { waterfall: format.fills.len() == 3, axis: c.axes.iter().any(|a| a.kind == ibis_doc_model::AxisKind::Value && !a.deleted) },
             };
             Some((kind, format))
         }

@@ -1058,7 +1058,7 @@ fn chart_xml(book_rel: &str, kind: NewChartKind) -> String {
             | NewChartKind::PercentStackedArea3D
     );
     let view3d = if is_3d {
-        "<c:view3D><c:rotX val=\"15\"/><c:rotY val=\"20\"/><c:rAngAx val=\"1\"/><c:depthPercent val=\"100\"/></c:view3D>"
+        "<c:view3D><c:rotX val=\"15\"/><c:rotY val=\"20\"/><c:depthPercent val=\"100\"/><c:rAngAx val=\"1\"/></c:view3D>"
     } else {
         ""
     };

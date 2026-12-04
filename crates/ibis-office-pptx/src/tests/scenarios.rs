@@ -2209,7 +2209,7 @@ pub(crate) fn chart_ex_box_whisker_data() {
     let boxes = |s: &mut Scenario| {
         s.with(|e, _| match e.selected_chart() {
             Some((_, _, c)) => match &c.ex {
-                Some(ChartEx::Box { boxes, .. }) => format!("{boxes:?}"),
+                Some(ChartEx::Box { series }) => format!("{:?}", series[0].boxes),
                 other => panic!("a box and whisker chart: {other:?}"),
             },
             None => panic!("a chart"),
@@ -2233,7 +2233,7 @@ pub(crate) fn chart_ex_box_whisker_data() {
     let saved = s.reopen();
     let read = saved.slides[1].shapes.iter().find_map(|sh| match &sh.kind {
         ShapeKind::Chart(c) => match &c.ex {
-            Some(ChartEx::Box { boxes, .. }) => Some(format!("{boxes:?}")),
+            Some(ChartEx::Box { series }) => Some(format!("{:?}", series[0].boxes)),
             _ => None,
         },
         _ => None,
@@ -2275,7 +2275,7 @@ pub(crate) fn chart_ex_format_labels_axis_and_fill() {
     s.menu("pptx.insert-chart.box-whisker");
     s.update(|e, _, cx| e.set_chart_ex_fill(0, Some(Rgb(0xFFC000)), cx));
     let boxed = s.with(|e, _| match e.selected_chart().and_then(|(_, _, c)| c.ex) {
-        Some(ChartEx::Box { fill, .. }) => Some(fill),
+        Some(ChartEx::Box { series }) => series.into_iter().next().map(|series| series.fill),
         _ => None,
     });
     assert!(matches!(boxed, Some(ibis_doc_model::Fill::Solid(c)) if c.rgb == Rgb(0xFFC000)), "{boxed:?}");

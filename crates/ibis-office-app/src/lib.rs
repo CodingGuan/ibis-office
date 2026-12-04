@@ -430,6 +430,7 @@ pub fn init(cx: &mut App) {
 /// ```text
 /// ibisOffice [--slide <number>] [<file.pptx|file.xlsx|file.docx>]
 /// ibisOffice --export png|pdf|pdf-image [--out-dir <dir>] [--width <px>] [--range 1,3-5] [--include-layout] <file.pptx|file.xlsx|file.docx>
+/// ibisOffice --export html [--out-dir <dir>] [--width <object image px>] <file.pptx|file.xlsx|file.docx>
 /// ibisOffice --export ui [--out-dir <dir>] [--steps start,pagedown,end] [<file.pptx|file.xlsx|file.docx>]
 /// ibisOffice [--timing] [--quit-after-first-frame] [<file>]
 /// ```
@@ -722,7 +723,7 @@ fn run_export(args: &Args, format: &str) -> Result<(), String> {
                 let presentation = read_file(path)?.presentation;
                 let sheet = args.slides.as_deref().map(export::parse_slides).transpose()?.and_then(|v| v.first().copied());
                 let english = shell::i18n::language() == shell::i18n::Language::English;
-                let written = html_export::export_html(&presentation, &out_dir, &name, english, sheet)?;
+                let written = html_export::export_html(&presentation, &out_dir, &name, english, sheet, args.width)?;
                 println!("{}", written.display());
                 return Ok(());
             }

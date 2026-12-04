@@ -143,7 +143,7 @@ pub(crate) fn legend_of(chart: &mut ibis_doc_model::Chart, value: &Value) -> Res
             l.side = side;
             l.layout = None;
         }
-        None => chart.legend = Some(Legend { source_position: Some(position), side, overlay: Some(false), layout: None, text: ChartText::default(), hidden: Vec::new() }),
+        None => chart.legend = Some(Legend { source_position: Some(position), side, overlay: Some(false), layout: None, text: ChartText::default(), use_series_names: false, hidden: Vec::new() }),
     }
     Ok(())
 }

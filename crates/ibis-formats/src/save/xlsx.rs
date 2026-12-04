@@ -4054,6 +4054,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             layout: n.layout.filter(|_| n.layout == o.layout),
             overlay: o.overlay,
             text: n.text.clone(),
+            use_series_names: o.use_series_names,
             hidden: n.hidden.clone(),
         }),
         (None, Some(n)) if n.overlay == Some(false) && n.layout.is_none() => Some(n.clone()),
@@ -4226,39 +4227,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
     }
     let old_v3d = old.groups.iter().find_map(|g| g.three_d);
     let new_v3d = new.groups.iter().find_map(|g| g.three_d);
-    if old_v3d != new_v3d {
-        let existing = doc.child(chart, "view3D");
-        match new_v3d {
-            Some(v3d) => {
-                let v = match existing {
-                    Some(node) => node,
-                    None => {
-                        let node = new_el(doc, "view3D");
-                        place(doc, chart, node, &["floor", "sideWall", "backWall", "plotArea", "legend", "plotVisOnly", "dispBlanksAs", "showDLblsOverMax", "extLst"]);
-                        node
-                    }
-                };
-                let set_or_insert = |doc: &mut XmlDocument, parent: NodeId, name: &str, val: &str, order: &[&str]| {
-                    if let Some(child) = doc.child(parent, name) {
-                        doc.set_attr(child, "val", val);
-                    } else {
-                        let child = valued(doc, name, val);
-                        place(doc, parent, child, order);
-                    }
-                };
-                const VIEW3D_ORDER: &[&str] = &["rotX", "hPercent", "rotY", "depthPercent", "rAngAx", "perspective", "extLst"];
-                set_or_insert(doc, v, "rotX", &v3d.rot_x.to_string(), VIEW3D_ORDER);
-                set_or_insert(doc, v, "rotY", &v3d.rot_y.to_string(), VIEW3D_ORDER);
-                set_or_insert(doc, v, "rAngAx", if v3d.right_angle_axes { "1" } else { "0" }, VIEW3D_ORDER);
-                set_or_insert(doc, v, "depthPercent", &v3d.depth_percent.to_string(), VIEW3D_ORDER);
-            }
-            None => {
-                if let Some(node) = existing {
-                    doc.detach(node);
-                }
-            }
-        }
-    }
+    super::pptx_chart_type::write_view3d(doc, chart, old_v3d, new_v3d);
     if old.title != new.title {
         let existing = doc.child(chart, "title");
         let deleted = doc.child(chart, "autoTitleDeleted");

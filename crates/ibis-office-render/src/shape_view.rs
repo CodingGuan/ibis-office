@@ -1311,6 +1311,7 @@ const STAND_INS: &[&str] = &["YuGothic", "YuMincho"];
 /// Office's names of typefaces and the names other systems install them
 /// under (macOS calls 游ゴシック "YuGothic").
 const TYPEFACE_ALIASES: &[(&str, &str)] = &[
+    ("隶书", "LiSu"), // i18n-ok（フォント名の対応表）
     // Windows' 游ゴシック first: it is what Office draws with (Office for
     // Mac brings it), before macOS' own (heavier) one.
     ("游ゴシック", "Yu Gothic"), // i18n-ok（フォント名の対応表（ファイルに保存されるフォント名）。font_label の対）
@@ -1507,8 +1508,8 @@ fn downloaded_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
 /// reference and compare the drawing alone. Nothing happens without the
 /// variable; the fonts are only held in memory.
 #[cfg(not(target_family = "wasm"))]
-fn add_extra_font_dirs(cx: &App, names: &mut HashSet<String>) {
-    let Some(dirs) = std::env::var_os("IBIS_EXTRA_FONT_DIRS") else { return };
+fn add_extra_font_dirs(cx: &App) -> bool {
+    let Some(dirs) = std::env::var_os("IBIS_EXTRA_FONT_DIRS") else { return false };
     let mut fonts = Vec::new();
     for dir in std::env::split_paths(&dirs) {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -1530,11 +1531,14 @@ fn add_extra_font_dirs(cx: &App, names: &mut HashSet<String>) {
         }
     }
     if fonts.is_empty() {
-        return;
+        return false;
     }
     match cx.text_system().add_fonts(fonts) {
-        Ok(()) => names.extend(cx.text_system().all_font_names()),
-        Err(err) => log::warn!("IBIS_EXTRA_FONT_DIRS: fonts could not be loaded: {err}"),
+        Ok(()) => true,
+        Err(err) => {
+            log::warn!("IBIS_EXTRA_FONT_DIRS: fonts could not be loaded: {err}");
+            false
+        }
     }
 }
 
@@ -1581,7 +1585,7 @@ fn split_collection(data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[cfg(target_family = "wasm")]
-fn add_extra_font_dirs(_: &App, _: &mut HashSet<String>) {}
+fn add_extra_font_dirs(_: &App) -> bool { false }
 
 /// Names and style read from the `name` and `OS/2` tables of an OpenType /
 /// TrueType font face.
@@ -2408,9 +2412,10 @@ impl Fonts {
         // added apart, by `add_embedded`.
         // Another text system than the first one (each scenario of the tests has its own)
         // is given the bundled fonts too: the list above is kept, they are not.
-        let first = SYSTEM_FONTS.get().is_none();
+        let mut initialized_fonts = false;
         let installed = SYSTEM_FONTS
             .get_or_init(|| {
+                initialized_fonts = true;
                 let mut names: HashSet<String> = cx.text_system().all_font_names().into_iter().collect();
                 if !BUNDLED_FONTS.is_empty() && !names.contains(BUNDLED_FAMILY) {
                     let fonts = BUNDLED_FONTS.iter().map(|data| std::borrow::Cow::Borrowed(*data)).collect();
@@ -2421,7 +2426,9 @@ impl Fonts {
                         Err(err) => log::warn!("bundled fonts could not be loaded: {err}"),
                     }
                 }
-                add_extra_font_dirs(cx, &mut names);
+                if add_extra_font_dirs(cx) {
+                    names.extend(cx.text_system().all_font_names());
+                }
                 let downloaded = downloaded_fonts();
                 if !downloaded.is_empty() {
                     match cx.text_system().add_fonts(downloaded) {
@@ -2445,7 +2452,7 @@ impl Fonts {
             if !already {
                 checked.push(weak);
             }
-            !first && !already
+            !initialized_fonts && !already
         };
         if new_system && !BUNDLED_FONTS.is_empty() {
             let fonts = BUNDLED_FONTS.iter().map(|data| std::borrow::Cow::Borrowed(*data)).collect();
@@ -2454,6 +2461,7 @@ impl Fonts {
             }
         }
         if new_system {
+            add_extra_font_dirs(cx);
             let downloaded = downloaded_fonts();
             if !downloaded.is_empty()
                 && let Err(err) = cx.text_system().add_fonts(downloaded)
@@ -3261,6 +3269,32 @@ fn as_axis_aligned_rect(subpaths: &[Vec<Point<Pixels>>]) -> Option<(f32, f32, f3
 }
 
 #[inline]
+pub(crate) fn pattern_runs(bits: u8, left: f32, right: f32, ox: f32, cell: f32, mut run: impl FnMut(f32, f32)) {
+    if bits == 0 || right <= left {
+        return;
+    }
+    if bits == 0xff {
+        run(left, right);
+        return;
+    }
+    let tile_width = 8.0 * cell;
+    let first_tile = ((left - ox) / tile_width).floor() as i64 - 1;
+    let last_tile = ((right - ox) / tile_width).ceil() as i64;
+    let tile_runs = &RUN_TABLE[bits as usize];
+    for t in first_tile..=last_tile {
+        for span in &tile_runs.runs[..tile_runs.count as usize] {
+            let col_start = t * 8 + span.offset as i64;
+            let col_end = col_start + span.len as i64;
+            let x0 = (ox + col_start as f32 * cell).max(left);
+            let x1 = (ox + col_end as f32 * cell).min(right);
+            if x1 > x0 {
+                run(x0, x1);
+            }
+        }
+    }
+}
+
+#[inline]
 fn paint_pattern_span(
     window: &mut Window,
     bits: u8,
@@ -3272,33 +3306,13 @@ fn paint_pattern_span(
     cell: f32,
     color: Hsla,
 ) {
-    if bits == 0 || right <= left || bottom_px <= top_px {
-        return;
-    }
-    if bits == 0xff {
-        window.paint_quad(gpui_kit::fill(
-            Bounds::new(point(px(left), px(top_px)), size(px(right - left), px(bottom_px - top_px))),
-            color,
-        ));
-        return;
-    }
-    let tile_width = 8.0 * cell;
-    let first_tile = ((left - ox) / tile_width).floor() as i64 - 1;
-    let last_tile = ((right - ox) / tile_width).ceil() as i64;
-    let tile_runs = &RUN_TABLE[bits as usize];
-    for t in first_tile..=last_tile {
-        for run in &tile_runs.runs[..tile_runs.count as usize] {
-            let col_start = t * 8 + run.offset as i64;
-            let col_end = col_start + run.len as i64;
-            let x0 = (ox + col_start as f32 * cell).max(left);
-            let x1 = (ox + col_end as f32 * cell).min(right);
-            if x1 > x0 {
-                window.paint_quad(gpui_kit::fill(
-                    Bounds::new(point(px(x0), px(top_px)), size(px(x1 - x0), px(bottom_px - top_px))),
-                    color,
-                ));
-            }
-        }
+    if bottom_px > top_px {
+        pattern_runs(bits, left, right, ox, cell, |x0, x1| {
+            window.paint_quad(gpui_kit::fill(
+                Bounds::new(point(px(x0), px(top_px)), size(px(x1 - x0), px(bottom_px - top_px))),
+                color,
+            ));
+        });
     }
 }
 
@@ -3314,7 +3328,10 @@ const PATTERN_CELL_POINTS: f32 = 72.0 / 96.0;
 pub(crate) fn paint_pattern(window: &mut Window, fill: &Fill, subpaths: &[Vec<Point<Pixels>>], origin: Point<Pixels>, scale: f32) {
     let Fill::Pattern { preset, foreground, .. } = fill else { return };
     let Some(tile) = ibis_doc_model::pattern_tile(preset) else { return };
+    let density = window.scale_factor();
     let cell = PATTERN_CELL_POINTS * ibis_doc_model::EMU_PER_POINT as f32 * scale;
+    // At 96 DPI the EMU conversion can leave a one-pixel cell a few ULPs short.
+    let cell = if (cell * density - 1.0).abs() < 1e-5 { density.recip() } else { cell };
     if cell <= 0.0 || subpaths.is_empty() {
         return;
     }
@@ -3357,7 +3374,7 @@ pub(crate) fn paint_pattern(window: &mut Window, fill: &Fill, subpaths: &[Vec<Po
     }
     // Cells smaller than a device pixel cannot be drawn as cells (a quad covers whole pixels, so a dotted line of 0.5 px cells comes out a solid line and the
     // pattern 4 times too dark). Paint the foreground's share of the tile (the set bits of 64) as one translucent fill, what a raster of the pattern averages to.
-    if cell * window.scale_factor() < 1.0 {
+    if cell * density < 1.0 - 1e-5 {
         let share = tile.iter().map(|b| b.count_ones()).sum::<u32>() as f32 / 64.0;
         let mean = Hsla { a: color.a * share, ..color };
         let closed: Vec<(Vec<Point<Pixels>>, bool)> = subpaths.iter().map(|p| (p.clone(), true)).collect();
@@ -3526,7 +3543,7 @@ fn shadow_parts(shadow: ibis_doc_model::Shadow, scale: f32) -> (f32, f32, f32, H
     (distance * angle.cos(), distance * angle.sin(), shadow.blur as f32 * scale, hsla(shadow.color))
 }
 
-fn shadow_anchor(align: ibis_doc_model::TileAlign, w: f64, h: f64, stroke_half: f64) -> (f64, f64) {
+pub(crate) fn shadow_anchor(align: ibis_doc_model::TileAlign, w: f64, h: f64, stroke_half: f64) -> (f64, f64) {
     let s = stroke_half;
     let w_ext = w + 2.0 * s;
     let h_ext = h + 2.0 * s;
@@ -3546,7 +3563,7 @@ fn shadow_anchor(align: ibis_doc_model::TileAlign, w: f64, h: f64, stroke_half: 
 
 /// Where a point of the shape (frame-relative EMU) goes in its shadow: scaled by `sx`, `sy` and skewed by `kx`, `ky` about the alignment point `anchor`
 /// (`a:outerShdw algn`), then moved by `dist` along `dir`.
-fn shadow_transform(shadow: &ibis_doc_model::Shadow, anchor: (f64, f64)) -> impl Fn((f64, f64)) -> (f64, f64) {
+pub(crate) fn shadow_transform(shadow: &ibis_doc_model::Shadow, anchor: (f64, f64)) -> impl Fn((f64, f64)) -> (f64, f64) {
     let (xa, ya) = anchor;
     let sx = shadow.sx as f64 / 100_000.0;
     let sy = shadow.sy as f64 / 100_000.0;
@@ -3663,7 +3680,7 @@ pub fn place<E: Styled>(element: E, frame: EmuRect, scale: f32) -> E {
 
 /// The picture of a [`BlipFill`](ibis_doc_model::BlipFill) over a frame, with its range, place, tiling and
 /// colour effects; `geometry` cuts it to an outline other than the frame.
-fn blip_fill_image(blip: &ibis_doc_model::BlipFill, geometry: Option<&Geometry>, flips: (bool, bool), frame: EmuRect, res: &Resources) -> Option<Arc<Image>> {
+pub(crate) fn blip_fill_image(blip: &ibis_doc_model::BlipFill, geometry: Option<&Geometry>, flips: (bool, bool), frame: EmuRect, res: &Resources) -> Option<Arc<Image>> {
     let mut picture = Picture::new(blip.media);
     picture.crop = blip.crop;
     picture.fill_rect = blip.fill_rect;
@@ -5616,7 +5633,7 @@ impl Placement {
 /// `points` moved `d` pixels to the right of their direction (a negative
 /// `d` to the left), each corner on the meeting of its two sides' moved
 /// lines (not further than four times `d` from it).
-fn offset_polyline(points: &[Point<Pixels>], closed: bool, d: f32) -> Vec<Point<Pixels>> {
+pub(crate) fn offset_polyline(points: &[Point<Pixels>], closed: bool, d: f32) -> Vec<Point<Pixels>> {
     let n = points.len();
     if n < 2 || d == 0.0 {
         return points.to_vec();

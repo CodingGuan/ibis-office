@@ -5,18 +5,34 @@
 //! objects the page cannot draw) rasterised as PNG pictures, in the page as data URIs: the one place that does it. A presentation is its slides
 //! (`ibis_formats::slides_html`), a workbook the sheet (`--range`: its number, the first by default), a document its body (`ibis_formats::docx_convert::export_html_with`).
 
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
 
-use ibis_doc_model::{EmuRect, EmuSize, Presentation, Shape, Slide, SlideId};
+use gpui_kit::HeadlessAppContext;
+use ibis_doc_model::{EmuRect, EmuSize, Fill, Presentation, Shape, ShapeKind, Slide, SlideId};
 
-use crate::export::{self, Format, Options};
+use crate::export::{self, Format, Options, PngCapture};
+use crate::render::chart_view::{WORD_CHART_EMU_PER_PIXEL, word_chart_png_area};
 
-/// The picture of `shape` as PNG bytes: the shape alone on a slide of its own size, drawn as `--export png` draws a slide, `width` pixels wide at most. `members` are the shapes of a
-/// SmartArt graphic (its frame draws nothing itself): drawn over it, moved so that the frame's corner is the slide's.
-pub(crate) fn rasterize(presentation: &Presentation, shape: &Shape, members: &[Shape], width: u32, scratch: &Path) -> Option<Vec<u8>> {
+/// The shape alone, drawn as `--export png` draws a slide. SmartArt members
+/// move with their frame so they stay at the same relative positions.
+fn rasterize(presentation: &Presentation, shape: &Shape, members: &[Shape], width: Option<u32>, scratch: &Path, cx: &mut HeadlessAppContext) -> Option<Vec<u8>> {
     let (w, h) = (shape.frame.width.max(12_700), shape.frame.height.max(12_700));
+    let frame = EmuRect::new(0, 0, w, h);
+    // Word's chart images use a 96 DPI canvas that includes the visible frame effects.
+    let word_chart = match &shape.kind {
+        ShapeKind::Chart(chart) if chart.word_layout => Some(chart),
+        _ => None,
+    };
+    let area = word_chart.map_or(frame, |chart| word_chart_png_area(chart, frame));
+    let width = width.unwrap_or_else(|| {
+        if word_chart.is_some() {
+            (area.width / WORD_CHART_EMU_PER_PIXEL).clamp(1, 2400) as u32
+        } else {
+            width_for(shape)
+        }
+    });
     let mut alone = shape.clone();
-    alone.frame = EmuRect::new(0, 0, w, h);
+    alone.frame = EmuRect::new(-area.x, -area.y, w, h);
     alone.rotation = 0;
     alone.floating = None;
     let mut slide = Slide::new(SlideId(1));
@@ -24,12 +40,12 @@ pub(crate) fn rasterize(presentation: &Presentation, shape: &Shape, members: &[S
     for member in members {
         let mut member = member.clone();
         member.floating = None;
-        member.frame.x -= shape.frame.x;
-        member.frame.y -= shape.frame.y;
+        member.frame.x -= shape.frame.x + area.x;
+        member.frame.y -= shape.frame.y + area.y;
         slide.shapes.push(member);
     }
     let mut mini = presentation.clone();
-    mini.slide_size = EmuSize::new(w, h);
+    mini.slide_size = EmuSize::new(area.width, area.height);
     mini.slides = vec![slide];
     mini.flow = None;
     mini.workbook = None;
@@ -55,8 +71,24 @@ pub(crate) fn rasterize(presentation: &Presentation, shape: &Shape, members: &[S
         notes_source: None,
         handout_marks: Default::default(),
     };
-    export::export(mini, &options).ok()?;
+    let capture = match word_chart {
+        Some(chart) if area != frame || chart.rounded_corners || fill_can_show_backdrop(&chart.background) => PngCapture::SampledWithAlpha,
+        Some(_) => PngCapture::Sampled,
+        None => PngCapture::Native,
+    };
+    export::export_object_png(mini, &options, capture, cx).ok()?;
     std::fs::read(scratch.join("shape-01.png")).ok()
+}
+
+fn fill_can_show_backdrop(fill: &Fill) -> bool {
+    match fill {
+        Fill::Solid(color) => color.alpha < 255,
+        Fill::Linear { stops, .. } | Fill::TileLinear { stops, .. } | Fill::Path { stops, .. } => {
+            stops.is_empty() || stops.iter().any(|stop| stop.color.alpha < 255)
+        }
+        Fill::Pattern { foreground, background, .. } => foreground.alpha < 255 || background.alpha < 255,
+        Fill::None | Fill::Image(_) | Fill::TileImage { .. } | Fill::Blip(_) => true,
+    }
 }
 
 /// A page of the width of `shape` in points at twice the points (a picture of 144 dpi), at most 2400 pixels.
@@ -65,9 +97,16 @@ fn width_for(shape: &Shape) -> u32 {
 }
 
 /// Write `<out_dir>/<name>.html` for the document in `presentation`; `sheet` is the 1-based sheet of a workbook (the first when `None`).
-pub(crate) fn export_html(presentation: &Presentation, out_dir: &Path, name: &str, english: bool, sheet: Option<usize>) -> Result<std::path::PathBuf, String> {
+/// An explicit `width` sets the pixel width of each rasterized object. The default follows its physical size.
+pub(crate) fn export_html(presentation: &Presentation, out_dir: &Path, name: &str, english: bool, sheet: Option<usize>, width: Option<u32>) -> Result<std::path::PathBuf, String> {
     let scratch = std::env::temp_dir().join(format!("ibisoffice-html-{}", std::process::id()));
-    let raster = |shape: &Shape, members: &[Shape]| rasterize(presentation, shape, members, width_for(shape), &scratch);
+    let renderer = RefCell::new(None);
+    let raster = |shape: &Shape, members: &[Shape]| {
+        // Reuse the loaded fonts for all objects and both transparency captures.
+        let mut renderer = renderer.borrow_mut();
+        let (_, cx) = renderer.get_or_insert_with(export::headless_app);
+        rasterize(presentation, shape, members, width, &scratch, cx)
+    };
     let html = if presentation.flow.is_some() {
         ibis_formats::docx_convert::export_html_with(presentation.flow.as_ref().expect("a document"), &raster)
     } else if presentation.workbook.is_some() {

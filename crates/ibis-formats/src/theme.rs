@@ -23,10 +23,9 @@ pub(crate) struct Theme {
     major_east_asian: Option<String>,
     minor_latin: Option<String>,
     minor_east_asian: Option<String>,
-    /// The fonts for Japanese text (`<a:font script="Jpan">`), which Word
-    /// uses when the East Asian font is left empty.
-    major_japanese: Option<String>,
-    minor_japanese: Option<String>,
+    /// Supplemental fonts by script (`a:font/@script`).
+    major_scripts: HashMap<String, String>,
+    minor_scripts: HashMap<String, String>,
     major_complex: Option<String>,
     minor_complex: Option<String>,
     pub(crate) fmt_scheme_name: Option<String>,
@@ -36,8 +35,17 @@ impl Theme {
     /// The Japanese font of the theme's major (headings) or minor (body)
     /// fonts, if it names one (`<a:font script="Jpan">`, else `ea`).
     pub(crate) fn japanese_font(&self, major: bool) -> Option<&str> {
-        let (jpan, ea) = if major { (&self.major_japanese, &self.major_east_asian) } else { (&self.minor_japanese, &self.minor_east_asian) };
-        jpan.as_deref().filter(|f| !f.is_empty()).or(ea.as_deref().filter(|f| !f.is_empty()))
+        self.script_font(major, "Jpan").or_else(|| self.east_asian_font(major))
+    }
+
+    pub(crate) fn script_font(&self, major: bool, script: &str) -> Option<&str> {
+        let fonts = if major { &self.major_scripts } else { &self.minor_scripts };
+        fonts.get(script).map(String::as_str)
+    }
+
+    fn east_asian_font(&self, major: bool) -> Option<&str> {
+        let font = if major { &self.major_east_asian } else { &self.minor_east_asian };
+        font.as_deref()
     }
 
     /// The theme's typefaces as Word's theme font references (`majorHAnsi`, `minorEastAsia`, ...) resolve them.
@@ -113,15 +121,17 @@ impl Theme {
             self.major_east_asian = typeface("majorFont", "ea");
             self.minor_latin = typeface("minorFont", "latin");
             self.minor_east_asian = typeface("minorFont", "ea");
-            let japanese = |group: &str| {
-                child(fonts, group)
-                    .and_then(|g| children(g, "font").find(|f| attr(*f, "script") == Some("Jpan")))
-                    .and_then(|f| attr(f, "typeface"))
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_string)
+            let script_fonts = |group: &str| {
+                let mut scripts = HashMap::new();
+                for font in child(fonts, group).into_iter().flat_map(|g| children(g, "font")) {
+                    if let (Some(script), Some(face)) = (attr(font, "script"), attr(font, "typeface").filter(|f| !f.is_empty())) {
+                        scripts.entry(script.to_string()).or_insert_with(|| face.to_string());
+                    }
+                }
+                scripts
             };
-            self.major_japanese = japanese("majorFont");
-            self.minor_japanese = japanese("minorFont");
+            self.major_scripts = script_fonts("majorFont");
+            self.minor_scripts = script_fonts("minorFont");
             self.major_complex = typeface("majorFont", "cs");
             self.minor_complex = typeface("minorFont", "cs");
         }
@@ -132,15 +142,12 @@ impl Theme {
 
     /// The theme's fonts, for the model.
     pub(crate) fn fonts(&self) -> ibis_doc_model::ThemeFonts {
-        let set = |latin: &Option<String>, east_asian: &Option<String>, japanese: &Option<String>, complex: &Option<String>| ibis_doc_model::FontSet {
-            latin: latin.clone(),
-            east_asian: east_asian.clone().or_else(|| japanese.clone()),
-            complex: complex.clone(),
+        let set = |major| ibis_doc_model::FontSet {
+            latin: self.typeface(if major { "+mj-lt" } else { "+mn-lt" }),
+            east_asian: self.east_asian_font(major).or_else(|| self.script_font(major, "Jpan")).map(str::to_string),
+            complex: if major { self.major_complex.clone() } else { self.minor_complex.clone() },
         };
-        ibis_doc_model::ThemeFonts {
-            major: set(&self.major_latin, &self.major_east_asian, &self.major_japanese, &self.major_complex),
-            minor: set(&self.minor_latin, &self.minor_east_asian, &self.minor_japanese, &self.minor_complex),
-        }
+        ibis_doc_model::ThemeFonts { major: set(true), minor: set(false) }
     }
 
     /// A scheme colour by its own name (`dk1`, `accent1`, …).
@@ -166,20 +173,23 @@ impl Theme {
     /// For the theme's East Asian font `name` (`+mn-ea`, `+mj-ea`) left
     /// empty by the theme: its Japanese font, if it names one.
     pub(crate) fn empty_east_asian_japanese(&self, name: &str) -> Option<String> {
-        let (ea, jpan) = match name {
-            "+mn-ea" => (&self.minor_east_asian, &self.minor_japanese),
-            "+mj-ea" => (&self.major_east_asian, &self.major_japanese),
+        let major = match name {
+            "+mn-ea" => false,
+            "+mj-ea" => true,
             _ => return None,
         };
-        ea.as_deref().filter(|f| !f.is_empty()).is_none().then(|| jpan.clone()).flatten()
+        if self.east_asian_font(major).is_some() {
+            return None;
+        }
+        self.script_font(major, "Jpan").map(str::to_string)
     }
 
     /// A Word document's theme East Asian font (`+mj-ea`, `+mn-ea`): the
     /// `ea` font, else the Japanese script's font, else the Latin one (a
     /// document written in Japanese, as the reader assumes).
     pub(crate) fn east_asian_typeface(&self, major: bool) -> Option<String> {
-        let (ea, jpan) = if major { (&self.major_east_asian, &self.major_japanese) } else { (&self.minor_east_asian, &self.minor_japanese) };
-        ea.clone().or_else(|| jpan.clone()).or_else(|| self.typeface(if major { "+mj-lt" } else { "+mn-lt" }))
+        self.east_asian_font(major).or_else(|| self.script_font(major, "Jpan")).map(str::to_string)
+            .or_else(|| self.typeface(if major { "+mj-lt" } else { "+mn-lt" }))
     }
 
     /// A Word document's theme Complex Script font (`+mj-cs`, `+mn-cs`): the
@@ -217,6 +227,7 @@ pub(crate) struct Colors<'t> {
     map: HashMap<String, String>,
     /// Keep the theme reference of a `a:schemeClr` on the colour it gives (presentations: the colour follows the theme).
     refs: bool,
+    pub(crate) word_3d_chart_fonts: bool,
 }
 
 impl<'t> Colors<'t> {
@@ -245,7 +256,7 @@ impl<'t> Colors<'t> {
                 apply(node);
             }
         }
-        Self { theme, map, refs: false }
+        Self { theme, map, refs: false, word_3d_chart_fonts: false }
     }
 
     /// These colours keep the theme reference of every `a:schemeClr` they resolve (see [`ibis_doc_model::ThemeRef`]).
@@ -259,7 +270,7 @@ impl<'t> Colors<'t> {
     }
 
     pub(crate) fn with_theme<'u>(&self, theme: &'u Theme) -> Colors<'u> {
-        Colors { theme, map: self.map.clone(), refs: self.refs }
+        Colors { theme, map: self.map.clone(), refs: self.refs, word_3d_chart_fonts: self.word_3d_chart_fonts }
     }
 
     /// A theme colour by name (`accent1`, `tx1`, …), through the colour map.

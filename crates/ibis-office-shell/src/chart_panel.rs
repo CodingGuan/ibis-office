@@ -441,7 +441,7 @@ impl SlideEditor {
         chart.legend = match (position, chart.legend.take().or(original)) {
             (None, _) => None,
             (Some(p), Some(l)) => Some(Legend { source_position: Some(p), side: side(p), layout: None, ..l }),
-            (Some(p), None) => Some(Legend { source_position: Some(p), side: side(p), overlay: Some(false), layout: None, text: Default::default(), hidden: Vec::new() }),
+            (Some(p), None) => Some(Legend { source_position: Some(p), side: side(p), overlay: Some(false), layout: None, text: Default::default(), use_series_names: false, hidden: Vec::new() }),
         };
         self.set_chart_through_file(slide, shape, chart, cx);
     }

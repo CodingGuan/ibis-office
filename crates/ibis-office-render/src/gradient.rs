@@ -33,6 +33,10 @@ pub fn color_at(stops: &[GradientStop], t: f32) -> Hsla {
 }
 
 pub fn color_at_mode(stops: &[GradientStop], t: f32, powerpoint: bool) -> Hsla {
+    rgba_at_mode(stops, t, powerpoint).into()
+}
+
+pub(crate) fn rgba_at_mode(stops: &[GradientStop], t: f32, powerpoint: bool) -> Rgba {
     let pos = t.clamp(0.0, 1.0) * 100_000.0;
     let (a, b) = match stops.iter().position(|s| s.position as f32 >= pos) {
         Some(0) => (stops[0], stops[0]),
@@ -64,7 +68,14 @@ pub fn color_at_mode(stops: &[GradientStop], t: f32, powerpoint: bool) -> Hsla {
             b - (b - a) * (1.0 - f) * (1.0 - f)
         }
     };
-    Rgba { r: mix(0), g: mix(1), b: mix(2), a: ca[3] + (cb[3] - ca[3]) * f }.into()
+    Rgba { r: mix(0), g: mix(1), b: mix(2), a: ca[3] + (cb[3] - ca[3]) * f }
+}
+
+pub(crate) fn linear_range(angle: i32, scaled: bool, w: f32, h: f32) -> (Pt, f32, f32) {
+    let (sin, cos) = (angle as f32 / 60_000.0).to_radians().sin_cos();
+    let (x, y) = if scaled && w > 0.0 && h > 0.0 { (cos / w, sin / h) } else { (cos, sin) };
+    let (span_x, span_y) = (x * w, y * h);
+    ((x, y), span_x.min(0.0) + span_y.min(0.0), span_x.max(0.0) + span_y.max(0.0))
 }
 
 /// `polygon` cut to the side of a line where `inside` is not negative.
@@ -330,15 +341,8 @@ pub(crate) fn gradient_pieces(
 ) {
     match fill {
         Fill::Linear { angle, scaled, stops } if !stops.is_empty() => {
-            let a = (*angle as f32 / 60_000.0).to_radians();
-            let n = if *scaled && w > 0.0 && h > 0.0 {
-                (a.cos() / w, a.sin() / h)
-            } else {
-                (a.cos(), a.sin())
-            };
+            let (n, t0, t1) = linear_range(*angle, *scaled, w, h);
             let t = |p: Pt| n.0 * p.0 + n.1 * p.1;
-            let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(t);
-            let (t0, t1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
             let extent = if *scaled && w > 0.0 && h > 0.0 {
                 w.hypot(h) * px_per_unit
             } else {

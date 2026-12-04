@@ -9179,7 +9179,9 @@ mod tests {
             background: crate::drawing::Fill::None,
             border: None,
             plot_background: crate::drawing::Fill::None,
+            outer_shadow: None,
             plot_border: None,
+            plot_outer_shadow: None,
             disp_blanks_as: None,
             plot_vis_only: true,
             data_table: None,
@@ -9191,6 +9193,7 @@ mod tests {
             ex_format: None,
             excel_layout: false,
             word_layout: false,
+            word_3d_default_frame: false,
             cell_refs: Vec::new(),
             ex_source: None,
         };

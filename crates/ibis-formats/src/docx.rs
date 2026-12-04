@@ -23,7 +23,7 @@ use roxmltree::{Document, Node};
 
 use crate::Error;
 use crate::save::docx::{AtomSource, ParaSource, SourceMap, TableSource};
-use crate::package::{Package, REL_OFFICE_DOCUMENT, Relationship};
+use crate::package::{Package, REL_OFFICE_DOCUMENT, REL_THEME_OVERRIDE, Relationship};
 use crate::theme::Theme;
 use crate::xml::{attr, attr_bool, attr_i64, child, children, elements};
 
@@ -2350,11 +2350,41 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
         let part = rels.get(rid).filter(|r| !r.external)?.target.clone();
         let xml = self.package.read_xml(&part).ok()?;
         let doc = parse(&part, &xml).ok()?;
-        let colors = crate::theme::Colors::new(self.theme, None, &[]);
+        let override_theme = self.package.related(&part, REL_THEME_OVERRIDE).ok().flatten().and_then(|part| {
+            let xml = self.package.read_xml(&part).ok()?;
+            let doc = parse(&part, &xml).ok()?;
+            Some(self.theme.with_override(doc.root_element()))
+        });
+        let root = doc.root_element();
+        let color_map = child(root, "clrMapOvr");
+        let colors = crate::theme::Colors::new(override_theme.as_ref().unwrap_or(self.theme), color_map, &[color_map]);
         // As Excel draws a chart of the old defaults (its thin grey border, its
         // 10 pt text): Word draws them so (DCHT).
-        let mut chart = crate::chart::read(doc.root_element(), &colors)?;
-        chart.word_layout = true;
+        let mut chart_rels = None;
+        let mut media = |id: &str| {
+            let rels = chart_rels.get_or_insert_with(|| self.package.relationships(&part).unwrap_or_default());
+            self.media(rels, id)
+        };
+        let mut chart = crate::chart::read_word_with_media(root, &colors, &mut media)?;
+        let word_pie = chart.is_word_3d_pie();
+        let plot_area_fill = |node| {
+            let props = child(node, "spPr")?;
+            child(props, "blipFill").or_else(|| {
+                let fill = child(props, "gradFill")?;
+                (word_pie && child(fill, "path").is_some()).then_some(fill)
+            })
+        };
+        let chart_fill = child(root, "spPr").and_then(|props| child(props, "blipFill"));
+        let plot_fill = child(root, "chart").and_then(|node| child(node, "plotArea")).and_then(plot_area_fill);
+        if chart_fill.is_some() || plot_fill.is_some() {
+            let mut read_fill = |node| crate::drawing_props::fill(&colors, node, None, None, &mut media);
+            if let Some(fill) = chart_fill.and_then(&mut read_fill) {
+                chart.background = fill;
+            }
+            if let Some(fill) = plot_fill.and_then(read_fill) {
+                chart.plot_background = fill;
+            }
+        }
         let extent = child(holder, "extent");
         let cx = extent.and_then(|e| e.attribute("cx")).and_then(|v| v.parse().ok()).unwrap_or(0i64);
         let cy = extent.and_then(|e| e.attribute("cy")).and_then(|v| v.parse().ok()).unwrap_or(0i64);

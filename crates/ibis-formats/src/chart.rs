@@ -7,14 +7,15 @@
 //! embedded workbook is not read.
 
 use ibis_doc_model::{
-    Axis, AxisCrosses, AxisKind, AxisSourceKind, Chart, ChartDataTable, TimeScale, TimeUnit, ChartGroup, ChartText, ChartTitle, ChartType, Color, DataLabels, Fill,
-    FractionRect, GradientStop, Grouping, LabelPiece, LabelPosition, Legend, LegendPosition, LineEnd, Marker,
-    MarkerSource, MarkerSourceSymbol, MarkerSymbol, Number, OfPieKind, OfPieSettings, OfPieSplit, PointLabel, RadarStyle, Series, Side, Stroke,
+    Axis, AxisCrosses, AxisKind, AxisSourceKind, Chart, ChartDataTable, TimeScale, TimeUnit, ChartGroup, ChartShape3D, ChartText, ChartTitle, ChartType, Color, DataLabels, Fill,
+    FractionRect, GradientStop, Grouping, Insets, LabelPiece, LabelPosition, Legend, LegendPosition, LineEnd, Marker,
+    MarkerSource, MarkerSourceSymbol, MarkerSymbol, MediaFormat, MediaId, Number, OfPieKind, OfPieSettings, OfPieSplit, PointLabel, RadarStyle, Series, Side, Stroke,
     Trendline, TrendlineType,
     ErrorBarDirection, ErrorBarType, ErrorBarValueType, ErrorBars,
 };
 use roxmltree::Node;
 
+use crate::reader::drawing_child;
 use crate::style::RunProps;
 use crate::theme::Colors;
 use crate::xml::{attr, attr_bool, attr_i64, child, children, elements, path};
@@ -48,14 +49,519 @@ pub(crate) fn read(space: Node, colors: &Colors) -> Option<Chart> {
     read_in(space, colors, true)
 }
 
+#[cfg(test)]
+pub(crate) fn read_word(space: Node, colors: &Colors) -> Option<Chart> {
+    read_word_with_media(space, colors, &mut |_| None)
+}
+
+pub(crate) fn read_word_with_media(
+    space: Node,
+    colors: &Colors,
+    media: &mut dyn FnMut(&str) -> Option<(MediaId, MediaFormat)>,
+) -> Option<Chart> {
+    read_with_layout(space, colors, true, true, media)
+}
+
+#[cfg(test)]
+mod view3d_tests {
+    use super::*;
+
+    #[test]
+    fn word_chart_placeholder_title_follows_chart_language() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for (language, title, series, expected) in [
+            ("zh-CN", "", "", "图表标题"),
+            ("zh-Hans", "", "", "图表标题"),
+            ("en-US", "", "", "Chart Title"),
+            ("zh-CN", "", "<c:tx><c:strLit><c:pt idx=\"0\"><c:v>系列 1</c:v></c:pt></c:strLit></c:tx>", "系列 1"),
+            ("zh-CN", "<c:tx><c:strLit><c:pt idx=\"0\"><c:v>标题</c:v></c:pt></c:strLit></c:tx>", "", "标题"),
+        ] {
+            let other_series = if series.is_empty() { "<c:ser/>" } else { "" };
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"><c:lang val="{language}"/>
+                <c:chart><c:title>{title}</c:title><c:plotArea><c:barChart>
+                <c:ser>{series}</c:ser>{other_series}</c:barChart></c:plotArea></c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let root = xml.root_element();
+            assert_eq!(read_word(root, &colors).unwrap().title.unwrap().text, expected);
+            if title.is_empty() && series.is_empty() {
+                assert_eq!(read(root, &colors).unwrap().title.unwrap().text, "Chart Title");
+            }
+        }
+    }
+
+    #[test]
+    fn word_stacked_2d_bars_keep_series_overlap() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for (tag, grouping, overlap, expected_word, expected_other) in [
+            ("barChart", "stacked", "", 0, 100),
+            ("barChart", "percentStacked", r#"<c:overlap val="-21"/>"#, -21, -21),
+            ("barChart", "stacked", r#"<c:overlap val="100"/>"#, 100, 100),
+            ("bar3DChart", "stacked", "", 100, 100),
+        ] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"><c:chart><c:plotArea>
+                <c:{tag}><c:grouping val="{grouping}"/>{overlap}<c:ser/></c:{tag}>
+                </c:plotArea></c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let root = xml.root_element();
+            let word = read_word(root, &colors).unwrap();
+            let other = read(root, &colors).unwrap();
+            assert!(matches!(word.groups[0].kind, ChartType::Bar { overlap, .. } if overlap == expected_word));
+            assert!(matches!(other.groups[0].kind, ChartType::Bar { overlap, .. } if overlap == expected_other));
+        }
+    }
+
+    #[test]
+    fn word_doughnut_legend_uses_series_for_explicitly_uniform_colors() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for (kind, vary_colors, by_series) in [
+            ("doughnutChart", r#"<c:varyColors val="0"/>"#, true),
+            ("doughnutChart", r#"<c:varyColors val="false"/>"#, true),
+            ("doughnutChart", r#"<c:varyColors val="1"/>"#, false),
+            ("doughnutChart", "<c:varyColors/>", false),
+            ("doughnutChart", "", false),
+            ("doughnutChart", r#"<ext:varyColors val="0"/>"#, false),
+            ("pie3DChart", r#"<c:varyColors val="0"/>"#, false),
+        ] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:ext="urn:extension">
+                <c:chart><c:plotArea><c:{kind}>{vary_colors}<c:ser/></c:{kind}></c:plotArea>
+                <c:legend/></c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let root = xml.root_element();
+            assert_eq!(read_word(root, &colors).unwrap().legend.unwrap().use_series_names, by_series, "{kind}: {vary_colors}");
+            assert!(!read(root, &colors).unwrap().legend.unwrap().use_series_names);
+        }
+    }
+
+    #[test]
+    fn word_scatter_uses_curves_when_chart_level_smooth_is_present() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for (style, setting, expected_word, expected_other) in [
+            ("marker", r#"<c:smooth val="1"/>"#, true, false),
+            ("lineMarker", "<c:smooth/>", true, false),
+            ("lineMarker", r#"<c:smooth val="0"/>"#, true, false),
+            ("smoothMarker", r#"<c:smooth val="0"/>"#, true, true),
+            ("marker", "", false, false),
+            ("smoothMarker", "", true, true),
+            ("lineMarker", r#"<ext:smooth val="1"/>"#, false, false),
+        ] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:ext="urn:extension">
+                <c:chart><c:plotArea><c:scatterChart><c:scatterStyle val="{style}"/>
+                <c:ser/>{setting}</c:scatterChart></c:plotArea></c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let root = xml.root_element();
+            let word = read_word(root, &colors).unwrap();
+            let other = read(root, &colors).unwrap();
+            assert_eq!(word.groups[0].kind, ChartType::Scatter { smooth: expected_word });
+            assert_eq!(other.groups[0].kind, ChartType::Scatter { smooth: expected_other });
+        }
+    }
+
+    #[test]
+    fn word_line_markers_keep_their_own_outline() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <c:chart><c:plotArea><c:lineChart><c:ser>
+                <c:marker><c:symbol val="circle"/><c:size val="9"/><c:spPr>
+                    <a:solidFill><a:srgbClr val="325AD2"/></a:solidFill>
+                    <a:ln w="28575"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln>
+                </c:spPr></c:marker>
+            </c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let word = read_word(xml.root_element(), &colors).unwrap();
+        let marker = word.groups[0].series[0].marker.as_ref().unwrap();
+        assert_eq!(marker.fill, Fill::Solid(Color::opaque(ibis_doc_model::Rgb(0x325AD2))));
+        let outline = marker.edge.as_ref().unwrap();
+        assert_eq!(outline.width, 28_575);
+        assert_eq!(outline.color, Color::WHITE);
+        let other = read(xml.root_element(), &colors).unwrap();
+        assert!(other.groups[0].series[0].marker.as_ref().unwrap().edge.is_none());
+    }
+
+    #[test]
+    fn word_of_pie_aggregate_takes_the_next_point_color() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for point_style in ["", r#"<c:dPt><c:idx val="2"/><c:spPr>
+            <a:solidFill><a:srgbClr val="123456"/></a:solidFill></c:spPr></c:dPt>"#] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <c:chart><c:plotArea><c:ofPieChart><c:ofPieType val="pie"/>
+                <c:varyColors val="1"/><c:ser>{point_style}<c:val><c:numLit>
+                <c:ptCount val="2"/><c:pt idx="0"><c:v>3</c:v></c:pt>
+                <c:pt idx="1"><c:v>4</c:v></c:pt></c:numLit></c:val></c:ser>
+                </c:ofPieChart></c:plotArea></c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let chart = read_word(xml.root_element(), &colors).unwrap();
+            let series = &chart.groups[0].series[0];
+            let expected = if point_style.is_empty() {
+                varied_color(2, &colors)
+            } else {
+                Color::opaque(ibis_doc_model::Rgb(0x123456))
+            };
+            assert_eq!(series.values.len(), 2);
+            assert_eq!(series.point_fills.iter().find(|(index, _)| *index == 2), Some(&(2, Fill::Solid(expected))));
+        }
+    }
+
+    #[test]
+    fn word_bar_picture_fill_keeps_series_and_point_media() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <c:chart><c:plotArea><c:barChart><c:varyColors val="1"/><c:ser>
+                <c:spPr><a:blipFill><a:blip r:embed="series"/><a:stretch/></a:blipFill></c:spPr>
+                <c:dPt><c:idx val="1"/><c:spPr><a:blipFill><a:blip r:embed="point"/>
+                    <a:srcRect l="12500"/><a:stretch/>
+                </a:blipFill></c:spPr></c:dPt>
+                <c:val><c:numLit><c:ptCount val="3"/>
+                    <c:pt idx="0"><c:v>2</c:v></c:pt><c:pt idx="1"><c:v>3</c:v></c:pt>
+                    <c:pt idx="2"><c:v>4</c:v></c:pt>
+                </c:numLit></c:val>
+            </c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let root = xml.root_element();
+        let chart = read_word_with_media(root, &colors, &mut |id| match id {
+            "series" => Some((MediaId(41), MediaFormat::Png)),
+            "point" => Some((MediaId(42), MediaFormat::Png)),
+            _ => None,
+        }).unwrap();
+        let series = &chart.groups[0].series[0];
+        assert_eq!(series.fill, Fill::Image(MediaId(41)));
+        let [(1, Fill::Blip(point))] = series.point_fills.as_slice() else {
+            panic!("expected only the explicit point picture");
+        };
+        assert_eq!(point.media, MediaId(42));
+        assert_eq!(point.crop.left, 12500);
+        let other = read(root, &colors).unwrap();
+        assert!(matches!(other.groups[0].series[0].fill, Fill::Solid(_)));
+    }
+
+    #[test]
+    fn word_three_dimensional_pie_uses_the_manual_outer_plot_rectangle() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let rect = Some(FractionRect { x: 12000, y: 10000, width: 75000, height: 50000 });
+        for (kind, target, word, other) in [
+            ("pie3DChart", "outer", rect, None),
+            ("pie3DChart", "inner", rect, rect),
+            ("pie3DChart", "", rect, None),
+            ("pieChart", "outer", None, None),
+            ("bar3DChart", "outer", None, None),
+        ] {
+            let layout_target = if target.is_empty() { String::new() } else { format!(r#"<c:layoutTarget val="{target}"/>"#) };
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"><c:chart>
+                <c:view3D><c:rotX val="30"/></c:view3D>
+                <c:plotArea><c:layout><c:manualLayout>
+                    {layout_target}<c:xMode val="edge"/><c:yMode val="edge"/>
+                    <c:x val="0.12"/><c:y val="0.10"/><c:w val="0.75"/><c:h val="0.50"/>
+                </c:manualLayout></c:layout><c:{kind}/></c:plotArea>
+                </c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let root = xml.root_element();
+            assert_eq!(read_word(root, &colors).unwrap().plot_area, word, "{kind} {target}");
+            assert_eq!(read(root, &colors).unwrap().plot_area, other, "{kind} {target}");
+        }
+    }
+
+    #[test]
+    fn a_three_dimensional_chart_reads_its_perspective() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for kind in ["bar3DChart", "line3DChart", "area3DChart", "pie3DChart", "surface3DChart"] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"><c:chart>
+                <c:view3D><c:rAngAx val="0"/><c:perspective val="80"/></c:view3D>
+                <c:plotArea><c:{kind}/></c:plotArea>
+                </c:chart></c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let chart = read(xml.root_element(), &colors).unwrap();
+            let view = chart.groups[0].three_d.unwrap();
+            assert!(!view.right_angle_axes, "{kind}");
+            assert_eq!(view.perspective, Some(80), "{kind}");
+        }
+    }
+
+    #[test]
+    fn only_an_office_perspective_element_supplies_a_default() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for (xml, expected) in [
+            ("", None),
+            ("<foreign:perspective/>", None),
+            ("<c:perspective/>", Some(30)),
+            (r#"<c:perspective val="241"/>"#, None),
+            (r#"<c:perspective val="0"/>"#, Some(0)),
+        ] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:foreign="urn:foreign">
+                <c:chart><c:view3D>{xml}</c:view3D><c:plotArea><c:pie3DChart/></c:plotArea></c:chart>
+                </c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let chart = read(xml.root_element(), &colors).unwrap();
+            assert_eq!(chart.groups[0].three_d.unwrap().perspective, expected);
+        }
+    }
+
+    #[test]
+    fn only_word_uses_zero_as_the_default_pie_rotation() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"><c:chart>
+            <c:view3D><c:rotX val="35"/></c:view3D>
+            <c:plotArea><c:pie3DChart/></c:plotArea>
+            </c:chart></c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let root = xml.root_element();
+        let word = read_word(root, &colors).unwrap();
+        let other = read(root, &colors).unwrap();
+        assert_eq!(word.groups[0].three_d.unwrap().rot_y, 0);
+        assert_eq!(other.groups[0].three_d.unwrap().rot_y, 20);
+    }
+
+    #[test]
+    fn only_unformatted_word_3d_charts_use_the_default_word_frame() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        for (kind, props, default_frame) in [
+            ("pie3DChart", "", true),
+            ("pie3DChart", "<c:spPr/>", false),
+            ("pie3DChart", r#"<c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="898989"/></a:solidFill></a:ln></c:spPr>"#, false),
+            ("pieChart", "", false),
+            ("bar3DChart", "", true),
+            ("bar3DChart", "<c:spPr/>", false),
+            ("line3DChart", "", true),
+            ("area3DChart", "", true),
+            ("surface3DChart", "", true),
+            ("barChart", "", false),
+            ("surfaceChart", "", false),
+        ] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <c:chart><c:plotArea><c:{kind}/></c:plotArea></c:chart>{props}
+            </c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let word = read_word(xml.root_element(), &colors).unwrap();
+            assert_eq!(word.word_3d_default_frame, default_frame, "{kind} {props}");
+            if default_frame {
+                assert_eq!(word.background, Fill::Solid(Color::WHITE));
+                assert_eq!(word.border.unwrap().color.rgb, ibis_doc_model::Rgb(0x898989));
+            } else if props == "<c:spPr/>" {
+                assert_eq!(word.border, None);
+            }
+            let sheet = read(xml.root_element(), &colors).unwrap();
+            assert!(!sheet.word_3d_default_frame);
+            if props.is_empty() {
+                assert_eq!(sheet.border.unwrap().color.rgb, ibis_doc_model::Rgb(0x868686));
+            }
+        }
+    }
+
+    #[test]
+    fn word_3d_pie_fill_replaces_the_series_outline_for_that_point() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <c:chart><c:plotArea><c:pie3DChart><c:ser>
+                <c:spPr><a:ln w="28575"><a:solidFill><a:srgbClr val="20BF0B"/></a:solidFill></a:ln></c:spPr>
+                <c:dPt><c:idx val="0"/><c:spPr><a:solidFill><a:srgbClr val="3E97D5"/></a:solidFill></c:spPr></c:dPt>
+                <c:dPt><c:idx val="1"/><c:spPr><a:solidFill><a:srgbClr val="3E97D5"/></a:solidFill>
+                    <a:ln w="9525"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>
+                </c:spPr></c:dPt>
+                <c:dPt><c:idx val="2"/><c:explosion val="10"/></c:dPt>
+            </c:ser></c:pie3DChart></c:plotArea></c:chart>
+            </c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let word = read_word(xml.root_element(), &colors).unwrap();
+        let series = &word.groups[0].series[0];
+        assert_eq!(series.stroke.as_ref().unwrap().width, 28_575);
+        let lines = |series: &Series| {
+            series.point_strokes.iter().map(|(i, line)| (*i, line.as_ref().map(|line| line.width))).collect::<Vec<_>>()
+        };
+        assert_eq!(lines(series), [(0, None), (1, Some(9_525))]);
+        let sheet = read(xml.root_element(), &colors).unwrap();
+        assert_eq!(lines(&sheet.groups[0].series[0]), [(1, Some(9_525))]);
+    }
+
+    #[test]
+    fn word_3d_pie_uses_its_series_fill_and_preserves_point_path_gradients() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <c:chart><c:plotArea><c:pie3DChart><c:varyColors val="1"/><c:ser>
+                <c:spPr><a:solidFill><a:srgbClr val="3E97D5"/></a:solidFill></c:spPr>
+                <c:dPt><c:idx val="1"/><c:spPr><a:gradFill>
+                    <a:gsLst>
+                        <a:gs pos="0"><a:srgbClr val="FF6600"/></a:gs>
+                        <a:gs pos="100000"><a:srgbClr val="542BEE"/></a:gs>
+                    </a:gsLst>
+                    <a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>
+                </a:gradFill></c:spPr></c:dPt>
+                <c:val><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>1</c:v></c:pt>
+                    <c:pt idx="1"><c:v>1</c:v></c:pt></c:numLit></c:val>
+            </c:ser></c:pie3DChart></c:plotArea></c:chart>
+            </c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let word = read_word(xml.root_element(), &colors).unwrap();
+        let series = &word.groups[0].series[0];
+        assert_eq!(series.fill, Fill::Solid(Color::opaque(ibis_doc_model::Rgb(0x3E97D5))));
+        assert_eq!(series.point_fills.len(), 1);
+        assert!(matches!(
+            &series.point_fills[..],
+            [(1, Fill::Path { path: ibis_doc_model::GradientPath::Circle, focus: [50_000, 50_000, 50_000, 50_000], stops })] if stops.len() == 2
+        ));
+        let sheet = read(xml.root_element(), &colors).unwrap();
+        let series = &sheet.groups[0].series[0];
+        assert_eq!(series.point_fills.len(), 2);
+        assert!(matches!(series.point_fills[0], (1, Fill::Linear { .. })));
+    }
+
+    #[test]
+    fn word_stacked_columns_preserve_series_and_point_path_gradients() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let gradient = r#"<c:spPr><a:gradFill>
+            <a:gsLst>
+                <a:gs pos="0"><a:srgbClr val="B5C4FA"/></a:gs>
+                <a:gs pos="90000"><a:srgbClr val="4764DE"/></a:gs>
+            </a:gsLst>
+            <a:path path="rect"><a:fillToRect l="100000" t="100000"/></a:path>
+        </a:gradFill></c:spPr>"#;
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="stacked"/><c:ser>
+                {gradient}<c:dPt><c:idx val="0"/>{gradient}</c:dPt>
+                <c:val><c:numLit><c:ptCount val="1"/><c:pt idx="0"><c:v>2</c:v></c:pt></c:numLit></c:val>
+            </c:ser></c:barChart></c:plotArea></c:chart>
+            </c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let word = read_word(xml.root_element(), &colors).unwrap();
+        let series = &word.groups[0].series[0];
+        assert!(matches!(
+            &series.fill,
+            Fill::Path { path: ibis_doc_model::GradientPath::Rect, focus: [100_000, 100_000, 0, 0], stops }
+                if stops.len() == 2 && stops[1].position == 90_000
+        ));
+        assert_eq!(series.point_fills, [(0, series.fill.clone())]);
+        let sheet = read(xml.root_element(), &colors).unwrap();
+        assert!(matches!(sheet.groups[0].series[0].fill, Fill::Linear { .. }));
+    }
+
+    #[test]
+    fn word_chart_frame_preserves_path_gradient() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <c:chart><c:plotArea><c:lineChart/></c:plotArea></c:chart>
+            <c:spPr><a:gradFill>
+                <a:gsLst>
+                    <a:gs pos="61000"><a:srgbClr val="FFFFFF"/></a:gs>
+                    <a:gs pos="100000"><a:srgbClr val="E9F2FF"/></a:gs>
+                </a:gsLst>
+                <a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>
+            </a:gradFill></c:spPr>
+            </c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let chart = read_word(xml.root_element(), &colors).unwrap();
+        assert!(matches!(chart.background, Fill::Path {
+            path: ibis_doc_model::GradientPath::Circle,
+            focus: [50_000, 50_000, 50_000, 50_000],
+            stops,
+        } if stops.len() == 2 && stops[0].position == 61_000));
+    }
+
+    #[test]
+    fn word_3d_chart_text_uses_the_east_asian_theme_script() {
+        let theme_xml = roxmltree::Document::parse(r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <a:themeElements><a:fontScheme>
+                <a:majorFont><a:latin typeface="Heading Latin"/><a:font script="Hans" typeface="Heading Hans"/></a:majorFont>
+                <a:minorFont><a:latin typeface="Body Latin"/><a:ea typeface="Generic East Asian"/>
+                    <a:font script="Hans" typeface="Body Hans"/><a:font script="Hant" typeface="Body Hant"/>
+                    <a:font script="Jpan" typeface="Body Japanese"/>
+                </a:minorFont>
+            </a:fontScheme></a:themeElements>
+        </a:theme>"#).unwrap();
+        let theme = crate::theme::Theme::read(theme_xml.root_element());
+        let colors = Colors::new(&theme, None, &[]);
+        for (chart_language, run_languages, typeface, expected) in [
+            ("en-US", r#"lang="zh-CN""#, "+mj-ea", "Heading Hans"),
+            ("zh-TW", "", "+mn-ea", "Body Hans"),
+            ("zh-CN", r#"lang="zh-TW""#, "+mn-ea", "Body Hant"),
+            ("zh-CN", r#"lang="en-US" altLang="zh-TW""#, "+mn-ea", "Body Hant"),
+            ("zh-CN", r#"lang="zh-CN" altLang="zh-TW""#, "+mn-ea", "Body Hans"),
+            ("zh-CN", r#"lang="ja-JP" altLang="zh-TW""#, "+mn-ea", "Body Japanese"),
+            ("zh-CN", r#"lang="en-US""#, "+mn-ea", "Generic East Asian"),
+            ("zh-CN", r#"lang="zh-CN""#, "Explicit Typeface", "Explicit Typeface"),
+        ] {
+            let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <c:lang val="{chart_language}"/><c:chart><c:title><c:tx><c:rich><a:p>
+                    <a:pPr><a:defRPr {run_languages}><a:latin typeface="+mn-lt"/><a:ea typeface="{typeface}"/></a:defRPr></a:pPr>
+                    <a:r><a:t>销售额</a:t></a:r>
+                </a:p></c:rich></c:tx></c:title><c:plotArea><c:pie3DChart/></c:plotArea></c:chart><c:spPr/>
+            </c:chartSpace>"#);
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let word = read_word(xml.root_element(), &colors).unwrap().title.unwrap().style;
+            assert_eq!(word.font.as_deref(), Some("Body Latin"));
+            assert_eq!(word.east_asian_font.as_deref(), Some(expected), "{run_languages}, {typeface}");
+            let other = read(xml.root_element(), &colors).unwrap().title.unwrap().style;
+            assert_eq!(other.east_asian_font, theme.typeface(typeface));
+        }
+    }
+}
+
 /// `read`; `legacy_border`: a chart of the old defaults has their thin grey
 /// border (Excel draws it; PowerPoint draws none, as measured on PCHT).
 pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
+    read_with_layout(space, colors, legacy_border, false, &mut |_| None)
+}
+
+fn read_with_layout(
+    space: Node,
+    colors: &Colors,
+    legacy_border: bool,
+    word_layout: bool,
+    media: &mut dyn FnMut(&str) -> Option<(MediaId, MediaFormat)>,
+) -> Option<Chart> {
     if crate::chart_ex::is_chart_ex(space) {
-        return crate::chart_ex::read(space, colors, legacy_border);
+        let mut chart = crate::chart_ex::read(space, colors, legacy_border, word_layout)?;
+        chart.word_layout = word_layout;
+        if word_layout && path(space, &["spPr", "ln"]).is_none() {
+            // Word gives ChartEx a thin chart-area outline when the part omits it.
+            chart.border = Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0xd9d9d9)), Stroke::DEFAULT_WIDTH));
+        }
+        if word_layout && let Some(plot) = path(space, &["chart", "plotArea"]) {
+            // Each ChartEx axis declared in Word has a thin default line. Keep
+            // explicit line styles, including noFill, after synthesizing legacy axes.
+            for (kind, scaling) in [(AxisKind::Category, "catScaling"), (AxisKind::Value, "valScaling")] {
+                let source_axes = children(plot, "axis").filter(|axis| child(*axis, scaling).is_some());
+                let axes = chart.axes.iter_mut().filter(|axis| axis.kind == kind);
+                for (axis, source) in axes.zip(source_axes) {
+                    axis.deleted = matches!(attr(source, "hidden"), Some("1" | "true"));
+                    axis.show_labels = child(source, "tickLabels").is_some();
+                    axis.line = shape_props(child(source, "spPr"), colors).1.unwrap_or_else(|| {
+                        Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0xd9d9d9)), Stroke::DEFAULT_WIDTH))
+                    });
+                }
+            }
+        }
+        return Some(chart);
     }
     let chart = child(space, "chart")?;
     let plot = child(chart, "plotArea")?;
+    let mut word_colors;
+    let colors = if word_layout && elements(plot).any(|node| {
+        node.tag_name().namespace() == plot.tag_name().namespace()
+            && matches!(node.tag_name().name(), "bar3DChart" | "line3DChart" | "area3DChart" | "pie3DChart" | "surface3DChart")
+    }) {
+        word_colors = colors.clone();
+        word_colors.word_3d_chart_fonts = true;
+        &word_colors
+    } else {
+        colors
+    };
     // A chart with no formatting of its own (as Excel 2007 wrote them) takes
     // that version's defaults: black text, an 18 pt bold title, a thin grey
     // border, and black axis lines and gridlines. (Its text may still have
@@ -95,6 +601,13 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         .filter(|s| (1..=48).contains(s) && (2..=7).contains(&((s - 1) % 8)))
         .map(|s| ((s - 1) % 8 - 1) as usize);
 
+    let chart_ns = chart.tag_name().namespace();
+    let view = elements(chart).find(|v| v.has_tag_name("view3D") && v.tag_name().namespace() == chart_ns);
+    let view_child = |name: &str| {
+        view.and_then(|v| elements(v).find(|p| p.has_tag_name(name) && p.tag_name().namespace() == chart_ns))
+    };
+    let view_value = |name: &str| view_child(name).and_then(unqualified_val).map(str::trim);
+
     let mut groups = Vec::new();
     let mut series_index = 0usize;
     for node in elements(plot) {
@@ -105,7 +618,8 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
                 ChartType::Bar {
                     horizontal: val(node, "barDir") == Some("bar"),
                     gap_width: val_f64(node, "gapWidth").unwrap_or(150.0).max(0.0) as u32,
-                    overlap: val_f64(node, "overlap").unwrap_or(if stacked { 100.0 } else { 0.0 }) as i32,
+                    overlap: val_f64(node, "overlap")
+                        .unwrap_or(if stacked && !(word_layout && node.has_tag_name("barChart")) { 100.0 } else { 0.0 }) as i32,
                 }
             }
             "ofPieChart" => ChartType::OfPie { kind: match val(node, "ofPieType") {
@@ -127,7 +641,14 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
                 first_angle: val_f64(node, "firstSliceAng").unwrap_or(0.0) as u32,
                 hole: val_f64(node, "holeSize").unwrap_or(50.0).clamp(0.0, 90.0) as u32,
             },
-            "scatterChart" => ChartType::Scatter { smooth: matches!(val(node, "scatterStyle"), Some("smooth" | "smoothMarker")) },
+            "scatterChart" => {
+                let style_smooth = matches!(val(node, "scatterStyle"), Some("smooth" | "smoothMarker"));
+                // Desktop WPS draws curves when this chart-level element is
+                // present, including charts that store val="0".
+                let smooth = style_smooth || (word_layout
+                    && elements(node).any(|n| n.has_tag_name((CHART_NS, "smooth"))));
+                ChartType::Scatter { smooth }
+            }
             "bubbleChart" => ChartType::Bubble { scale: val_f64(node, "bubbleScale").unwrap_or(100.0).clamp(0.0, 300.0) as u32 },
             "stockChart" => ChartType::Stock {
                 up_down_bars: child(node, "upDownBars").is_some(),
@@ -157,6 +678,13 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         // Retained-only groups must not advance supported groups' palette/name
         // fallback indices (these groups used to be skipped by this reader).
         let retained_only = matches!(kind, ChartType::Radar { .. } | ChartType::OfPie { .. });
+        let word_pie = word_layout && node.has_tag_name("pie3DChart");
+        let word_bar = word_layout && node.has_tag_name("barChart");
+        let mut picture_fill = |props: Node<'_, '_>| {
+            let blip = word_bar.then(|| drawing_child(props, "blipFill")).flatten()?;
+            crate::drawing_props::fill(colors, blip, None, None, media)
+        };
+        let group_labels = if word_pie { child(node, "dLbls") } else { None };
         let mut retained_index = 0;
         let mut last_categories = None;
         let series = children(node, "ser")
@@ -164,7 +692,17 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
                 let index = val_f64(ser, "idx").map(|v| v as usize).unwrap_or(if retained_only { retained_index } else { series_index });
                 retained_index += 1;
                 if !retained_only { series_index += 1; }
-                let mut series = read_series(ser, index, line_like, vary, &base, colors, mono_accent, &mut last_categories);
+                // A series label block overrides the chart's labels, including when it deletes them.
+                let labels = child(ser, "dLbls").or(group_labels)
+                    .and_then(|d| read_labels_with_range(d, &base, colors, &dlbl_range_cache(ser)));
+                let mut series = read_series(ser, index, line_like, vary, labels, colors, mono_accent, &mut last_categories, word_layout, word_pie, word_bar, &mut picture_fill);
+                if word_layout && vary && matches!(kind, ChartType::OfPie { .. }) {
+                    // The primary plot's aggregate is styled as the point after the cached values.
+                    let index = series.values.len();
+                    if !series.point_fills.iter().any(|(point, _)| *point == index) {
+                        series.point_fills.push((index, Fill::Solid(varied_color(index, colors))));
+                    }
+                }
                 // Excel for Mac draws no marker for a series of an unformatted
                 // chart whose `c:marker` names a symbol but gives it no `spPr`
                 // (measured on a user's private workbook: four line
@@ -238,14 +776,19 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         } else {
             None
         };
-        let three_d = node.tag_name().name().ends_with("3DChart") && !node.has_tag_name("surface3DChart");
+        let three_d = node.tag_name().name().ends_with("3DChart")
+            && (word_layout || !node.has_tag_name("surface3DChart") || view.is_some());
         let three_d = three_d.then(|| {
-            let view = child(chart, "view3D");
-            let get = |name: &str| view.and_then(|v| val_f64(v, name));
+            let get = |name: &str| view_value(name).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let word_pie = word_layout && matches!(kind, ChartType::Pie { .. });
             ibis_doc_model::View3D {
-                rot_x: get("rotX").unwrap_or(15.0) as i32,
-                rot_y: get("rotY").unwrap_or(20.0) as i32,
-                right_angle_axes: view.and_then(|v| val_bool(v, "rAngAx")).unwrap_or(true),
+                implicit: word_pie && view.is_none(),
+                rot_x: get("rotX").unwrap_or(if word_pie { 30.0 } else { 15.0 }) as i32,
+                rot_y: get("rotY").unwrap_or(if word_pie { 0.0 } else { 20.0 }) as i32,
+                right_angle_axes: !matches!(view_value("rAngAx"), Some("0" | "false" | "off")),
+                perspective: view_child("perspective").and_then(|p| {
+                    unqualified_val(p).map_or(Some(30), |s| s.trim().parse::<u8>().ok().filter(|&n| n <= 240))
+                }),
                 depth_percent: get("depthPercent").unwrap_or(100.0).clamp(20.0, 2000.0) as u32,
                 height_percent: get("hPercent").map(|v| v.clamp(5.0, 500.0) as u32),
                 series_in_depth: val(node, "grouping") == Some("standard"),
@@ -422,6 +965,11 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         overlay: child(l, "overlay").and_then(|n| attr_bool(n, "val").or_else(|| attr(n, "val").is_none().then_some(true))),
         layout: path(l, &["layout", "manualLayout"]).and_then(manual_rect),
         text: text_style(child(l, "txPr"), &base, colors),
+        // Desktop WPS shows series keys for a monochrome Word doughnut.
+        use_series_names: word_layout && groups.len() == 1 && elements(plot).any(|node| {
+            node.has_tag_name((CHART_NS, "doughnutChart"))
+                && matches!(axis_val(node, "varyColors"), Some("0" | "false" | "off"))
+        }),
         hidden: children(l, "legendEntry")
             .filter(|e| val_bool(*e, "delete").unwrap_or(false))
             .filter_map(|e| val_f64(e, "idx").map(|v| v as usize))
@@ -459,6 +1007,11 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
                     let series: Vec<&Series> = groups.iter().flat_map(|g| &g.series).collect();
                     if series.len() == 1 && !series[0].name.is_empty() {
                         series[0].name.clone()
+                    } else if word_layout && val(space, "lang").and_then(theme_script) == Some("Hans") {
+                        let mut title_colors = colors.clone();
+                        title_colors.word_3d_chart_fonts = true;
+                        style = text_style(child(t, "txPr"), &title_default, &title_colors);
+                        "图表标题".to_string()
                     } else {
                         "Chart Title".to_string()
                     }
@@ -469,11 +1022,23 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         (!text.trim().is_empty()).then_some(ChartTitle { text, style, at })
     });
 
+    let word_3d_pie = word_layout && matches!(groups.as_slice(), [group]
+        if matches!(group.kind, ChartType::Pie { .. }) && group.three_d.is_some());
+    // A Word 3-D pie has no axes outside its plot. WPS uses the same manual
+    // rectangle for both layout targets, including when the target is omitted.
     let plot_area = path(plot, &["layout", "manualLayout"])
-        .filter(|m| val(*m, "layoutTarget") == Some("inner"))
+        .filter(|m| match val(*m, "layoutTarget") {
+            Some("inner") => true,
+            None | Some("outer") => word_3d_pie,
+            _ => false,
+        })
         .and_then(manual_rect);
-    let (background, border) = shape_props(child(space, "spPr"), colors);
+    let word_3d_default_frame = word_layout && legacy && groups.iter().any(|group| group.three_d.is_some());
+    let frame_props = child(space, "spPr");
+    let (background, border) = shape_props_with_path_gradients(frame_props, colors, word_layout);
+    let outer_shadow = crate::drawing_props::effects(colors, frame_props.and_then(|props| child(props, "effectLst")), None).shadow;
     let border = match (legacy, border) {
+        (true, None) if word_3d_default_frame => Some(Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0x898989)), 9_525))),
         (true, None) if legacy_border => Some(Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0x868686)), 9_525))),
         (_, border) => border,
     };
@@ -481,7 +1046,10 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
     // shape: the shape shows through; PowerPoint 16.0.20527.20088).
     let background = background.or((legacy && legacy_border).then_some(Fill::Solid(Color::WHITE)));
 
-    let (plot_background, plot_border) = shape_props(child(plot, "spPr"), colors);
+    let plot_props = child(plot, "spPr");
+    let word_pie_default_frame = legacy && word_3d_pie;
+    let (plot_background, plot_border) = shape_props_with_path_gradients(plot_props, colors, word_pie_default_frame);
+    let plot_outer_shadow = crate::drawing_props::effects(colors, plot_props.and_then(|props| child(props, "effectLst")), None).shadow;
     let plot_border = plot_border.flatten();
     // A 3-D chart's walls (`c:backWall`, else `c:sideWall`) are its plot's ground.
     let plot_background = plot_background.or_else(|| {
@@ -522,8 +1090,10 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         plot_area,
         background: background.unwrap_or_default(),
         border: border.flatten(),
+        outer_shadow,
         plot_background: plot_background.unwrap_or_default(),
         plot_border,
+        plot_outer_shadow,
         disp_blanks_as,
         plot_vis_only,
         data_table,
@@ -536,7 +1106,8 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
         ex: None,
         ex_format: None,
         excel_layout: false,
-        word_layout: false,
+        word_layout,
+        word_3d_default_frame,
         cell_refs: cell_refs(plot, &groups_len),
         ex_source: None,
     })
@@ -591,8 +1162,18 @@ fn manual_rect(layout: Node) -> Option<FractionRect> {
 
 /// Fill and outline from `c:spPr`. The outer `None`s mean "not stated".
 pub(crate) fn shape_props(sp_pr: Option<Node>, colors: &Colors) -> (Option<Fill>, Option<Option<Stroke>>) {
+    shape_props_with_path_gradients(sp_pr, colors, false)
+}
+
+fn shape_props_with_path_gradients(sp_pr: Option<Node>, colors: &Colors, path_gradients: bool) -> (Option<Fill>, Option<Option<Stroke>>) {
     let Some(sp_pr) = sp_pr else { return (None, None) };
-    let fill = elements(sp_pr).find_map(|n| fill(n, colors));
+    let fill = elements(sp_pr).find_map(|n| {
+        if path_gradients && n.tag_name().name() == "gradFill" && drawing_child(n, "path").is_some() {
+            crate::drawing_props::parse_grad_fill(colors, n, None)
+        } else {
+            fill(n, colors)
+        }
+    });
     let stroke = child(sp_pr, "ln").map(|ln| stroke(ln, colors));
     (fill, stroke)
 }
@@ -633,8 +1214,9 @@ fn fill(node: Node, colors: &Colors) -> Option<Fill> {
 
 /// `a:ln`; `None` for "no line".
 fn stroke(ln: Node, colors: &Colors) -> Option<Stroke> {
-    let color = match elements(ln).find_map(|n| fill(n, colors)) {
-        Some(Fill::Solid(c)) => c,
+    let paint = elements(ln).find_map(|n| fill(n, colors));
+    let color = match &paint {
+        Some(Fill::Solid(c)) => *c,
         Some(Fill::Linear { stops, .. }) => stops.first()?.color,
         Some(_) => return None,
         // An outline without a fill stated uses the text colour.
@@ -645,6 +1227,18 @@ fn stroke(ln: Node, colors: &Colors) -> Option<Stroke> {
         LineEnd::parse(e.and_then(|e| attr(e, "type")), e.and_then(|e| attr(e, "w")), e.and_then(|e| attr(e, "len")))
     };
     let dash = val(ln, "prstDash").and_then(ibis_doc_model::LineDash::parse).unwrap_or_default();
+    let cap = match attr(ln, "cap") {
+        Some("rnd") => ibis_doc_model::LineCap::Round,
+        Some("sq") => ibis_doc_model::LineCap::Square,
+        _ => ibis_doc_model::LineCap::Flat,
+    };
+    let join = if child(ln, "round").is_some() {
+        ibis_doc_model::LineJoin::Round
+    } else if child(ln, "bevel").is_some() {
+        ibis_doc_model::LineJoin::Bevel
+    } else {
+        ibis_doc_model::LineJoin::Miter
+    };
     Some(Stroke {
         color,
         width: attr_i64(ln, "w").unwrap_or(Stroke::DEFAULT_WIDTH),
@@ -652,11 +1246,11 @@ fn stroke(ln: Node, colors: &Colors) -> Option<Stroke> {
         head: end("headEnd"),
         tail: end("tailEnd"),
         dash,
-        cap: ibis_doc_model::LineCap::Flat,
-        join: ibis_doc_model::LineJoin::Miter,
-        compound: ibis_doc_model::LineCompound::Single,
-        alignment: ibis_doc_model::LineAlignment::Center,
-        fill: None,
+        cap,
+        join,
+        compound: attr(ln, "cmpd").and_then(ibis_doc_model::LineCompound::parse).unwrap_or_default(),
+        alignment: attr(ln, "algn").and_then(ibis_doc_model::LineAlignment::parse).unwrap_or_default(),
+        fill: paint.filter(|fill| matches!(fill, Fill::Linear { .. })),
         min_drawn_width: 0,
     })
 }
@@ -667,19 +1261,61 @@ fn text_style(tx_pr: Option<Node>, base: &ChartText, colors: &Colors) -> ChartTe
     run_style(def, base, colors)
 }
 
+fn theme_script(language: &str) -> Option<&'static str> {
+    let mut subtags = language.split('-');
+    let primary = subtags.next()?;
+    if primary.eq_ignore_ascii_case("ja") {
+        return Some("Jpan");
+    }
+    if primary.eq_ignore_ascii_case("ko") {
+        return Some("Hang");
+    }
+    if !primary.eq_ignore_ascii_case("zh") {
+        return None;
+    }
+    let mut traditional = false;
+    for subtag in subtags {
+        if subtag.eq_ignore_ascii_case("Hans") {
+            return Some("Hans");
+        }
+        if subtag.eq_ignore_ascii_case("Hant") {
+            return Some("Hant");
+        }
+        traditional |= ["TW", "HK", "MO"].iter().any(|region| subtag.eq_ignore_ascii_case(region));
+    }
+    Some(if traditional { "Hant" } else { "Hans" })
+}
+
+fn word_chart_theme_font(rpr: Node, run: &RunProps, colors: &Colors) -> Option<String> {
+    let major = match child(rpr, "ea").and_then(|n| attr(n, "typeface"))? {
+        "+mj-ea" => true,
+        "+mn-ea" => false,
+        _ => return None,
+    };
+    // WPS resolves a run's East Asian language from lang, then altLang.
+    // In the Chinese WPS export, an untagged run uses Hans regardless of c:lang.
+    let (lang, alt) = (run.lang.as_deref(), run.alt_lang.as_deref());
+    let script = lang.and_then(theme_script)
+        .or_else(|| alt.and_then(theme_script))
+        .or_else(|| (lang.is_none() && alt.is_none()).then_some("Hans"))?;
+    colors.theme().script_font(major, script).map(str::to_string)
+}
+
 fn run_style(rpr: Node, base: &ChartText, colors: &Colors) -> ChartText {
     let mut run = RunProps::default();
     run.merge(rpr, colors);
     let hidden = child(rpr, "noFill").is_some();
+    let east_asian = if colors.word_3d_chart_fonts { word_chart_theme_font(rpr, &run, colors) } else { None };
     ChartText {
         size: run.size.unwrap_or(base.size),
         bold: run.bold.unwrap_or(base.bold),
         color: if hidden { None } else { run.color.or(base.color) },
         // Each script's typeface falls back to the inherited one, not to the
         // other script's.
-        font: run.latin.clone().or_else(|| base.font.clone()),
-        east_asian_font: run.east_asian.clone().or_else(|| base.east_asian_font.clone()),
+        font: run.latin.or_else(|| base.font.clone()),
+        east_asian_font: east_asian.or(run.east_asian).or_else(|| base.east_asian_font.clone()),
         spacing: run.spacing.unwrap_or(base.spacing),
+        glow: run.glow.unwrap_or(base.glow),
     }
 }
 
@@ -763,7 +1399,7 @@ fn varied_color(index: usize, colors: &Colors) -> Color {
 /// formatting thousands of dates for each takes long).
 type LastCategories = Option<((Vec<Option<String>>, Option<String>, bool), Vec<String>)>;
 
-fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &ChartText, colors: &Colors, mono_accent: Option<usize>, last: &mut LastCategories) -> Series {
+fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, labels: Option<DataLabels>, colors: &Colors, mono_accent: Option<usize>, last: &mut LastCategories, word_layout: bool, word_pie: bool, word_bar: bool, picture_fill: &mut dyn FnMut(Node) -> Option<Fill>) -> Series {
     let name = child(ser, "tx").map(|t| cache_points(t).0.into_iter().flatten().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     // Numeric categories (such as dates) are shown with their format code.
     let categories = child(ser, "cat")
@@ -791,7 +1427,14 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
     let (values, format) = child(ser, "val").or_else(|| child(ser, "yVal")).map(cache_points).unwrap_or_default();
     let values = values.into_iter().map(|v| v.and_then(|t| t.trim().parse().ok()).map(Number)).collect::<Vec<_>>();
 
-    let (fill, stroke_props) = shape_props(child(ser, "spPr"), colors);
+    let mut series_shape_props = |node| {
+        let props = child(node, "spPr");
+        let (fill, stroke) = shape_props_with_path_gradients(props, colors, word_pie || word_bar);
+        (props.and_then(&mut *picture_fill).or(fill), stroke)
+    };
+    let (fill, stroke_props) = series_shape_props(ser);
+    // Picture fills and explicit Word pie series fills are inherited by points.
+    let vary = vary && !(word_pie && fill.is_some()) && fill.as_ref().and_then(Fill::media).is_none();
     let accent = default_color(index, colors, mono_accent);
     let (fill, stroke) = if line_like {
         // A line series is drawn by its outline; 2.25 pt in the theme colour by default.
@@ -820,18 +1463,32 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
         (fill.unwrap_or(Fill::Solid(accent)), if automatic { None } else { stroke_props.flatten() })
     };
 
-    let mut point_strokes: Vec<(usize, Option<Stroke>)> = children(ser, "dPt")
-        .filter_map(|p| Some((val_f64(p, "idx")? as usize, shape_props(child(p, "spPr"), colors).1?)))
-        .collect();
+    let mut point_strokes = Vec::new();
+    let mut point_fills = Vec::new();
+    for point in children(ser, "dPt") {
+        let Some(index) = val_f64(point, "idx") else { continue };
+        let (fill, outline) = series_shape_props(point);
+        // A Word pie point's own fill replaces the series styling, including its inherited outline.
+        if let Some(outline) = outline.or_else(|| (word_pie && fill.is_some() && stroke.is_some()).then_some(None)) {
+            point_strokes.push((index as usize, outline));
+        }
+        if let Some(fill) = fill {
+            point_fills.push((index as usize, fill));
+        }
+    }
     let explosion = val_f64(ser, "explosion").unwrap_or(0.0).clamp(0.0, 400.0) as u32;
     let point_explosions: Vec<(usize, u32)> = children(ser, "dPt")
         .filter_map(|p| Some((val_f64(p, "idx")? as usize, val_f64(p, "explosion")?.clamp(0.0, 400.0) as u32)))
         .collect();
-    let mut point_fills: Vec<(usize, Fill)> = children(ser, "dPt")
-        .filter_map(|p| {
-            let idx = val_f64(p, "idx")? as usize;
-            Some((idx, shape_props(child(p, "spPr"), colors).0?))
+    let shape_3d = |node| {
+        let props = path(node, &["spPr", "sp3d"])?;
+        Some(ChartShape3D {
+            flat_material: props.attribute("prstMaterial").map(|material| material == "flat"),
+            contour_width: attr_i64(props, "contourW").unwrap_or(0).max(0),
         })
+    };
+    let point_shapes_3d = children(ser, "dPt")
+        .filter_map(|p| Some((val_f64(p, "idx")? as usize, shape_3d(p)?)))
         .collect();
     if vary {
         // Each point takes the next theme colour unless it has its own.
@@ -858,7 +1515,9 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
             Some("triangle") => MarkerSymbol::Triangle,
             _ => MarkerSymbol::Circle,
         };
-        let fill = shape_props(child(m, "spPr"), colors).0.unwrap_or(Fill::Solid(accent));
+        let (fill, edge) = shape_props(child(m, "spPr"), colors);
+        let fill = fill.unwrap_or(Fill::Solid(accent));
+        let edge = if word_layout { edge.flatten() } else { None };
         let source = MarkerSource {
             symbol: match axis_val(m, "symbol") {
                 Some("auto") => Some(MarkerSourceSymbol::Auto),
@@ -877,10 +1536,8 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
             },
             size: axis_val(m, "size").and_then(|v| v.parse().ok()),
         };
-        Marker { source: Some(source), symbol, size: axis_val(m, "size").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(5.0).clamp(2.0, 72.0) as u32, fill, edge: None }
+        Marker { source: Some(source), symbol, size: axis_val(m, "size").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(5.0).clamp(2.0, 72.0) as u32, fill, edge }
     });
-    let cell_range = dlbl_range_cache(ser);
-    let labels = child(ser, "dLbls").and_then(|d| read_labels_with_range(d, base, colors, &cell_range));
     let trendline = child(ser, "trendline").map(|t| {
         let kind = axis_val(t, "trendlineType")
             .and_then(TrendlineType::from_ooxml_str)
@@ -945,6 +1602,14 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
             minus,
         }
     });
+    let effects = crate::drawing_props::effects(colors, child(ser, "spPr").and_then(|p| child(p, "effectLst")), None);
+    let point_outer_shadows = children(ser, "dPt")
+        .filter_map(|p| {
+            let index = val_f64(p, "idx")? as usize;
+            let props = child(p, "spPr")?;
+            Some((index, crate::drawing_props::effects(colors, child(props, "effectLst"), None).shadow))
+        })
+        .collect();
     Series {
         name,
         categories,
@@ -955,8 +1620,13 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
         point_fills,
         point_strokes,
         explosion,
-        inner_shadow: child(ser, "spPr").and_then(|p| child(p, "effectLst")).and_then(|e| crate::drawing_props::effects(colors, Some(e), None).inner_shadow),
+        outer_shadow: effects.shadow,
+        point_outer_shadows,
+        inner_shadow: effects.inner_shadow,
+        glow: effects.glow,
         point_explosions,
+        shape_3d: shape_3d(ser).unwrap_or_default(),
+        point_shapes_3d,
         marker,
         labels,
         trendline,
@@ -1014,14 +1684,48 @@ fn read_labels(node: Node, base: &ChartText, colors: &Colors) -> Option<DataLabe
     read_labels_with_range(node, base, colors, &std::collections::HashMap::new())
 }
 
+fn read_label_insets(body: Option<Node>, inherited: Insets) -> Option<Insets> {
+    let body = body?;
+    let (left, top, right, bottom) = (attr_i64(body, "lIns"), attr_i64(body, "tIns"), attr_i64(body, "rIns"), attr_i64(body, "bIns"));
+    if left.is_none() && top.is_none() && right.is_none() && bottom.is_none() {
+        return None;
+    }
+    Some(Insets {
+        left: left.unwrap_or(inherited.left),
+        top: top.unwrap_or(inherited.top),
+        right: right.unwrap_or(inherited.right),
+        bottom: bottom.unwrap_or(inherited.bottom),
+    })
+}
+
+fn read_label_wrap(body: Option<Node>) -> Option<bool> {
+    match attr(body?, "wrap") {
+        Some("square") => Some(true),
+        Some("none") => Some(false),
+        _ => None,
+    }
+}
+
 fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_range: &std::collections::HashMap<usize, String>) -> Option<DataLabels> {
     if val_bool(node, "delete").unwrap_or(false) {
         return None;
     }
     let style = text_style(child(node, "txPr"), base, colors);
+    let body = path(node, &["txPr", "bodyPr"]);
+    let insets = read_label_insets(body, DataLabels::WORD_DEFAULT_INSETS);
+    let inherited_insets = insets.unwrap_or(DataLabels::WORD_DEFAULT_INSETS);
     let (fill, border) = shape_props(child(node, "spPr"), colors);
     let fill = fill.unwrap_or_default();
     let border = border.flatten();
+    let effects = |node| {
+        path(node, &["spPr", "effectLst"]).map(|list| crate::drawing_props::effects(colors, Some(list), None))
+    };
+    let series_effects = effects(node).unwrap_or_default();
+    let rounded = child(node, "extLst").is_some_and(|list| {
+        list.descendants()
+            .filter(|n| n.has_tag_name(("http://schemas.microsoft.com/office/drawing/2012/chart", "spPr")))
+            .any(|n| matches!(child(n, "prstGeom").and_then(|g| attr(g, "prst")), Some("roundRect" | "wedgeRoundRectCallout")))
+    });
     let format = child(node, "numFmt")
         .filter(|f| !attr_bool(*f, "sourceLinked").unwrap_or(false))
         .and_then(|f| attr(f, "formatCode"))
@@ -1045,7 +1749,12 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
             let point_style = first_run
                 .map(|rpr| run_style(rpr, &text_style(child(d, "txPr"), &style, colors), colors))
                 .or_else(|| child(d, "txPr").map(|t| text_style(Some(t), &style, colors)));
+            let point_body = path(d, &["txPr", "bodyPr"]);
+            let rich_body = rich.and_then(|r| child(r, "bodyPr"));
+            let point_insets = read_label_insets(point_body, inherited_insets);
+            let rich_insets = read_label_insets(rich_body, point_insets.unwrap_or(inherited_insets));
             let (point_fill, point_border) = shape_props(child(d, "spPr"), colors);
+            let point_effects = effects(d);
             let show_value = val_bool(d, "showVal");
             let show_percent = val_bool(d, "showPercent");
             let show_category = val_bool(d, "showCatName");
@@ -1065,8 +1774,12 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
                 offset,
                 text,
                 style: point_style,
+                insets: rich_insets.or(point_insets),
+                wrap: read_label_wrap(rich_body).or_else(|| read_label_wrap(point_body)),
                 fill: point_fill,
                 border: point_border,
+                outer_shadow: point_effects.as_ref().map(|effects| effects.shadow),
+                soft_edge: point_effects.map(|effects| effects.soft_edge),
                 position: val(d, "dLblPos").map(label_position),
             })
         })
@@ -1080,8 +1793,13 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
         position: val(node, "dLblPos").map(label_position),
         format,
         style,
+        insets,
+        wrap: read_label_wrap(body),
         fill,
         border,
+        rounded,
+        outer_shadow: series_effects.shadow,
+        soft_edge: series_effects.soft_edge,
         points,
     })
 }
@@ -1269,10 +1987,65 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
 }
 
 #[cfg(test)]
+mod word_chart_ex_axis_tests {
+    use super::read_with_layout;
+    use crate::theme::{Colors, Theme};
+    use ibis_doc_model::{AxisKind, Rgb};
+
+    #[test]
+    fn word_pareto_preserves_primary_and_secondary_axis_lines() {
+        let xml = r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <cx:chartData><cx:data id="0"><cx:strDim type="cat"><cx:lvl ptCount="1"><cx:pt idx="0">First</cx:pt></cx:lvl></cx:strDim>
+            <cx:numDim type="val"><cx:lvl ptCount="1"><cx:pt idx="0">10</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData>
+          <cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="pareto"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion>
+            <cx:axis id="0"><cx:catScaling/><cx:tickLabels/></cx:axis>
+            <cx:axis id="1"><cx:valScaling/><cx:tickLabels/></cx:axis>
+            <cx:axis id="2"><cx:valScaling/><cx:tickLabels/><cx:spPr><a:ln><a:noFill/></a:ln></cx:spPr></cx:axis>
+          </cx:plotArea></cx:chart>
+        </cx:chartSpace>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let theme = Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let chart = read_with_layout(doc.root_element(), &colors, true, true, &mut |_| None).unwrap();
+        let axes: Vec<_> = chart.axes.iter().filter(|a| a.kind == AxisKind::Value).collect();
+        assert_eq!(axes[0].line.as_ref().map(|line| line.color.rgb), Some(Rgb(0xd9d9d9)));
+        assert!(axes[1].line.is_none());
+
+        let chart = read_with_layout(doc.root_element(), &colors, true, false, &mut |_| None).unwrap();
+        assert!(chart.axes.iter().filter(|a| a.kind == AxisKind::Value).all(|axis| axis.line.is_none()));
+    }
+
+    #[test]
+    fn word_funnel_has_a_default_category_axis_line() {
+        let xml = r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <cx:chartData><cx:data id="0"><cx:strDim type="cat"><cx:lvl ptCount="1"><cx:pt idx="0">First</cx:pt></cx:lvl></cx:strDim>
+            <cx:numDim type="val"><cx:lvl ptCount="1"><cx:pt idx="0">10</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData>
+          <cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="funnel"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion>
+            <cx:axis id="1"><cx:catScaling gapWidth="0.06"/><cx:tickLabels/></cx:axis></cx:plotArea></cx:chart>
+        </cx:chartSpace>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let theme = Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let chart = read_with_layout(doc.root_element(), &colors, true, true, &mut |_| None).unwrap();
+        let axis = chart.axes.iter().find(|a| a.kind == AxisKind::Category).unwrap();
+        assert_eq!(axis.line.as_ref().map(|line| line.color.rgb), Some(Rgb(0xd9d9d9)));
+        assert!(axis.show_labels && !axis.deleted);
+
+        let chart = read_with_layout(doc.root_element(), &colors, true, false, &mut |_| None).unwrap();
+        assert!(chart.axes.iter().find(|a| a.kind == AxisKind::Category).unwrap().line.is_none());
+
+        let explicit = xml.replace("<cx:tickLabels/>", r#"<cx:tickLabels/><cx:spPr><a:ln><a:noFill/></a:ln></cx:spPr>"#);
+        let explicit = roxmltree::Document::parse(&explicit).unwrap();
+        let chart = read_with_layout(explicit.root_element(), &colors, true, true, &mut |_| None).unwrap();
+        assert!(chart.axes.iter().find(|a| a.kind == AxisKind::Category).unwrap().line.is_none());
+    }
+}
+
+#[cfg(test)]
 mod label_separator_tests {
     use super::read_labels;
     use crate::theme::Colors;
-    use ibis_doc_model::ChartText;
+    use ibis_doc_model::{ChartText, Insets};
 
     #[test]
     fn separator_is_read_as_written() {
@@ -1281,6 +2054,26 @@ mod label_separator_tests {
         let doc = roxmltree::Document::parse(xml).unwrap();
         let labels = read_labels(doc.root_element(), &ChartText::default(), &Colors::new(&crate::theme::Theme::default(), None, &[])).unwrap();
         assert_eq!(labels.separator.as_deref(), Some("\n"));
+    }
+
+    #[test]
+    fn data_label_body_properties_inherit_and_rich_text_takes_priority() {
+        let xml = r#"<c:dLbls xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <c:dLbl><c:idx val="0"/><c:txPr><a:bodyPr lIns="19050" wrap="square"/></c:txPr></c:dLbl>
+          <c:dLbl><c:idx val="1"/><c:txPr><a:bodyPr/></c:txPr></c:dLbl>
+          <c:dLbl><c:idx val="2"/><c:tx><c:rich><a:bodyPr rIns="0" tIns="0" wrap="none"/><a:p><a:r><a:t>8.2</a:t></a:r></a:p></c:rich></c:tx>
+            <c:txPr><a:bodyPr lIns="19050" rIns="38100" wrap="square"/></c:txPr></c:dLbl>
+          <c:txPr><a:bodyPr lIns="76200" rIns="76200" bIns="76200" wrap="none"/></c:txPr><c:showVal val="1"/>
+        </c:dLbls>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let labels = read_labels(doc.root_element(), &ChartText::default(), &Colors::new(&crate::theme::Theme::default(), None, &[])).unwrap();
+        let inherited = Insets { left: 76_200, top: 19_050, right: 76_200, bottom: 76_200 };
+        assert_eq!(labels.insets, Some(inherited));
+        assert_eq!(labels.points[0].insets, Some(Insets { left: 19_050, ..inherited }));
+        assert_eq!(labels.points[1].insets, None);
+        assert_eq!(labels.points[2].insets, Some(Insets { left: 19_050, top: 0, right: 0, bottom: 76_200 }));
+        assert_eq!(labels.wrap, Some(false));
+        assert_eq!(labels.points.iter().map(|p| p.wrap).collect::<Vec<_>>(), [Some(true), None, Some(false)]);
     }
 }
 

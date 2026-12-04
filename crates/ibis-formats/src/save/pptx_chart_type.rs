@@ -8,7 +8,7 @@
 //! theirs (a line's `c:marker`, a bar's `c:invertIfNegative`, the fill of a
 //! bar or area becoming the line's colour and back), and the axes' places.
 
-use ibis_doc_model::{ChartGroup, ChartType, Grouping};
+use ibis_doc_model::{ChartGroup, ChartType, Grouping, View3D};
 use ibis_ooxml::{NodeId, XmlDocument};
 
 use crate::Error;
@@ -69,7 +69,7 @@ fn prefix(doc: &XmlDocument, node: NodeId) -> String {
 }
 
 /// A new child `name` of `parent`, where the schema's `order` puts it.
-fn insert_ordered(doc: &mut XmlDocument, parent: NodeId, name: &str, order: &[&str]) -> NodeId {
+pub(super) fn insert_ordered(doc: &mut XmlDocument, parent: NodeId, name: &str, order: &[&str]) -> NodeId {
     let pos = order.iter().position(|n| *n == name).unwrap_or(order.len());
     let at = doc
         .children(parent)
@@ -96,9 +96,51 @@ fn remove(doc: &mut XmlDocument, parent: NodeId, names: &[&str]) {
     }
 }
 
-fn grouping_value(family: Family, grouping: Grouping, is_3d: bool) -> &'static str {
+/// Save the chart-level camera without rewriting the plot groups or the untouched view settings.
+pub(super) fn write_view3d(doc: &mut XmlDocument, chart: NodeId, old: Option<View3D>, new: Option<View3D>) {
+    const CHART_ORDER: &[&str] = &[
+        "title", "autoTitleDeleted", "pivotFmts", "view3D", "floor", "sideWall", "backWall", "plotArea",
+        "legend", "plotVisOnly", "dispBlanksAs", "showDLblsOverMax", "extLst",
+    ];
+    const VIEW_ORDER: &[&str] = &["rotX", "hPercent", "rotY", "depthPercent", "rAngAx", "perspective", "extLst"];
+    let fields = |view: View3D| [
+        Some(i64::from(view.rot_x)), view.height_percent.map(i64::from), Some(i64::from(view.rot_y)),
+        Some(i64::from(view.depth_percent)), Some(i64::from(view.right_angle_axes)), view.perspective.map(i64::from),
+    ];
+    let old = old.filter(|v| !v.implicit).map(fields);
+    let new = new.filter(|v| !v.implicit).map(fields);
+    if old == new {
+        return;
+    }
+    let child = |doc: &XmlDocument, parent, name| {
+        doc.elements(parent).find(|&n| doc.local_name(n) == name && doc.namespace(n) == doc.namespace(parent))
+    };
+    let existing = child(doc, chart, "view3D");
+    let Some(new) = new else {
+        if let Some(node) = existing {
+            doc.detach(node);
+        }
+        return;
+    };
+    let node = existing.unwrap_or_else(|| insert_ordered(doc, chart, "view3D", CHART_ORDER));
+    let old = existing.and(old).unwrap_or([None; 6]);
+    for ((name, before), after) in VIEW_ORDER.iter().zip(old).zip(new) {
+        if before == after {
+            continue;
+        }
+        let current = child(doc, node, *name);
+        if let Some(value) = after {
+            let field = current.unwrap_or_else(|| insert_ordered(doc, node, name, VIEW_ORDER));
+            doc.set_attr(field, "val", &value.to_string());
+        } else if let Some(field) = current {
+            doc.detach(field);
+        }
+    }
+}
+
+fn grouping_value(family: Family, grouping: Grouping, series_in_depth: bool) -> &'static str {
     match (family, grouping) {
-        (Family::Bar, Grouping::Standard) => if is_3d { "standard" } else { "clustered" },
+        (Family::Bar, Grouping::Standard) => if series_in_depth { "standard" } else { "clustered" },
         (_, Grouping::Standard) => "standard",
         (_, Grouping::Stacked) => "stacked",
         (_, Grouping::PercentStacked) => "percentStacked",
@@ -202,7 +244,8 @@ pub(crate) fn convert_group(doc: &mut XmlDocument, plot: NodeId, node: NodeId, o
         }
     }
     if to != Family::Pie && to != Family::Doughnut && to != Family::Scatter && to != Family::Bubble && to != Family::Surface {
-        set_val(doc, node, "grouping", order, grouping_value(to, new.grouping, is_3d));
+        let series_in_depth = new.three_d.is_some_and(|view| view.series_in_depth);
+        set_val(doc, node, "grouping", order, grouping_value(to, new.grouping, series_in_depth));
     }
     // Its series.
     if from != to {

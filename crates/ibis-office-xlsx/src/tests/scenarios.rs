@@ -8860,7 +8860,7 @@ macro_rules! chartex_sample {
             s.screenshot("chart");
             let charts: Vec<ibis_doc_model::Chart> = s.with(|e, _| e.slide().shapes.iter().filter_map(|sh| match &sh.kind { ibis_doc_model::ShapeKind::Chart(c) => Some((**c).clone()), _ => None }).collect());
             assert_eq!(charts.len(), 1, "the chart is read");
-            let points: usize = charts[0].groups.iter().flat_map(|g| g.series.iter()).map(|ser| ser.values.iter().flatten().count()).sum::<usize>() + charts[0].ex.as_ref().map_or(0, |ex| match ex { ibis_doc_model::ChartEx::Box { boxes, .. } => boxes.len(), ibis_doc_model::ChartEx::Treemap { nodes: t, .. } | ibis_doc_model::ChartEx::Sunburst(t) => t.len(), _ => 0 });
+            let points: usize = charts[0].groups.iter().flat_map(|g| g.series.iter()).map(|ser| ser.values.iter().flatten().count()).sum::<usize>() + charts[0].ex.as_ref().map_or(0, |ex| match ex { ibis_doc_model::ChartEx::Box { series } => series.iter().flat_map(|s| s.boxes.iter().flatten()).count(), ibis_doc_model::ChartEx::Treemap { nodes: t, .. } | ibis_doc_model::ChartEx::Sunburst(t) => t.len(), _ => 0 });
             assert!(points >= $min_series, "{} has its data: {points} points", $file);
         }
     };
@@ -20468,7 +20468,7 @@ fn chtype003_3d_rotation_settings_and_series_depth() {
     let c = s.with(|e, _| e.sheet_chart().map(|(_, c)| c.clone())).unwrap();
     assert_eq!(c.groups[0].kind, ChartType::Bar { horizontal: false, gap_width: 150, overlap: 0 });
     assert_eq!(c.groups[0].grouping, Grouping::Standard);
-    assert_eq!(c.groups[0].three_d, Some(View3D { rot_x: 15, rot_y: 20, right_angle_axes: true, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 }));
+    assert_eq!(c.groups[0].three_d, Some(View3D { implicit: false, rot_x: 15, rot_y: 20, right_angle_axes: true, perspective: None, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 }));
 
     s.menu("xlsx.chart-format");
     assert!(s.with(|e, _| e.wb().chart_edit.is_some()));
@@ -20476,21 +20476,21 @@ fn chtype003_3d_rotation_settings_and_series_depth() {
     // 1. Modify 3D rotation via set_sheet_chart_3d_rotation
     s.update(|e, _, cx| e.set_sheet_chart_3d_rotation(Some(35), Some(45), Some(true), Some(150), cx));
     let view = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
-    assert_eq!(view, View3D { rot_x: 35, rot_y: 45, right_angle_axes: true, depth_percent: 150, height_percent: None, series_in_depth: true, gap_depth: 150 });
+    assert_eq!(view, View3D { implicit: false, rot_x: 35, rot_y: 45, right_angle_axes: true, perspective: None, depth_percent: 150, height_percent: None, series_in_depth: true, gap_depth: 150 });
 
     // 2. Undo & Redo
     s.update(|e, window, cx| e.undo(&crate::Undo, window, cx));
     let view_undone = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
-    assert_eq!(view_undone, View3D { rot_x: 15, rot_y: 20, right_angle_axes: true, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 });
+    assert_eq!(view_undone, View3D { implicit: false, rot_x: 15, rot_y: 20, right_angle_axes: true, perspective: None, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 });
 
     s.update(|e, window, cx| e.redo(&crate::Redo, window, cx));
     let view_redone = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
-    assert_eq!(view_redone, View3D { rot_x: 35, rot_y: 45, right_angle_axes: true, depth_percent: 150, height_percent: None, series_in_depth: true, gap_depth: 150 });
+    assert_eq!(view_redone, View3D { implicit: false, rot_x: 35, rot_y: 45, right_angle_axes: true, perspective: None, depth_percent: 150, height_percent: None, series_in_depth: true, gap_depth: 150 });
 
     // 3. Reset defaults
     s.update(|e, _, cx| e.reset_sheet_chart_3d_rotation(cx));
     let view_reset = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
-    assert_eq!(view_reset, View3D { rot_x: 15, rot_y: 20, right_angle_axes: true, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 });
+    assert_eq!(view_reset, View3D { implicit: false, rot_x: 15, rot_y: 20, right_angle_axes: true, perspective: None, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 });
 
     // 4. Set custom rotation and save & reload roundtrip
     s.update(|e, _, cx| e.set_sheet_chart_3d_rotation(Some(25), Some(30), Some(false), Some(120), cx));
@@ -20501,7 +20501,7 @@ fn chtype003_3d_rotation_settings_and_series_depth() {
     let sh = saved.slides[0].shapes.iter().find(|x| matches!(x.kind, ShapeKind::Chart(_))).unwrap();
     let ShapeKind::Chart(saved_chart) = &sh.kind else { unreachable!() };
     assert_eq!(saved_chart.groups[0].grouping, Grouping::Standard);
-    assert_eq!(saved_chart.groups[0].three_d, Some(View3D { rot_x: 25, rot_y: 30, right_angle_axes: false, depth_percent: 120, height_percent: None, series_in_depth: true, gap_depth: 150 }));
+    assert_eq!(saved_chart.groups[0].three_d, Some(View3D { implicit: false, rot_x: 25, rot_y: 30, right_angle_axes: false, perspective: None, depth_percent: 120, height_percent: None, series_in_depth: true, gap_depth: 150 }));
 }
 
 /// XLSX-CHTYPE-009 3D折れ線, XLSX-CHTYPE-010 3D円, XLSX-CHTYPE-015 3D面:
@@ -20549,15 +20549,15 @@ fn chtype009_010_015_insert_3d_line_pie_area() {
         let view = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
         // The series lie one behind another where the chart has a `grouping` of "standard" (3-D line, area); a 3-D pie has none, so it is read as not in depth.
         let series_in_depth = !matches!(kind, NewChartKind::Pie3D);
-        assert_eq!(view, View3D { rot_x: 25, rot_y: 35, right_angle_axes: true, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 }, "{kind:?}");
+        assert_eq!(view, View3D { implicit: false, rot_x: 25, rot_y: 35, right_angle_axes: true, perspective: None, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 }, "{kind:?}");
 
         // Undo & Redo
         s.update(|e, window, cx| e.undo(&crate::Undo, window, cx));
         let view_undone = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
-        assert_ne!(view_undone, View3D { rot_x: 25, rot_y: 35, right_angle_axes: true, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 });
+        assert_ne!(view_undone, View3D { implicit: false, rot_x: 25, rot_y: 35, right_angle_axes: true, perspective: None, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 });
         s.update(|e, window, cx| e.redo(&crate::Redo, window, cx));
         let view_redone = s.with(|e, _| e.sheet_chart().and_then(|(_, c)| c.groups[0].three_d)).unwrap();
-        assert_eq!(view_redone, View3D { rot_x: 25, rot_y: 35, right_angle_axes: true, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 });
+        assert_eq!(view_redone, View3D { implicit: false, rot_x: 25, rot_y: 35, right_angle_axes: true, perspective: None, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 });
 
         // Save & Reopen
         let name = format!("{kind:?}");
@@ -20570,7 +20570,7 @@ fn chtype009_010_015_insert_3d_line_pie_area() {
         let saved_shape = saved_slide.shapes.iter().find(|sh| matches!(&sh.kind, ShapeKind::Chart(_))).cloned();
         assert!(saved_shape.is_some(), "{kind:?}: chart preserved on reopen");
         let ShapeKind::Chart(saved_chart) = saved_shape.unwrap().kind else { unreachable!() };
-        assert_eq!(saved_chart.groups[0].three_d, Some(View3D { rot_x: 25, rot_y: 35, right_angle_axes: true, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 }));
+        assert_eq!(saved_chart.groups[0].three_d, Some(View3D { implicit: false, rot_x: 25, rot_y: 35, right_angle_axes: true, perspective: None, depth_percent: 120, height_percent: None, series_in_depth, gap_depth: 150 }));
     }
 }
 
@@ -22013,7 +22013,7 @@ fn chtype028_box_treemap_sunburst_in_a_workbook() {
         assert_eq!(ex, Some(true), "{kind:?}: a chartEx chart is on the sheet");
         let kind_ok = s.with(move |e, _| e.slide().shapes.iter().any(|sh| match &sh.kind {
             ShapeKind::Chart(c) => match (&c.ex, kind) {
-                (Some(ibis_doc_model::ChartEx::Box { boxes, .. }), ibis_formats::NewChartKind::BoxWhisker) => boxes.len() == 3,
+                (Some(ibis_doc_model::ChartEx::Box { series }), ibis_formats::NewChartKind::BoxWhisker) => series.iter().flat_map(|s| s.boxes.iter().flatten()).count() == 3,
                 (Some(ibis_doc_model::ChartEx::Treemap { nodes: t, .. }), ibis_formats::NewChartKind::Treemap) => t.len() == 3,
                 (Some(ibis_doc_model::ChartEx::Sunburst(t)), ibis_formats::NewChartKind::Sunburst) => t.len() == 3 && t[0].children.len() == 2,
                 _ => false,

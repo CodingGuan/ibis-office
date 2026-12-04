@@ -408,6 +408,9 @@ fn retheme_chart_text(text: &mut crate::chart::ChartText, colors: &[(String, Rgb
     if let Some(c) = &mut text.color {
         c.retheme(colors);
     }
+    if let Some((color, _)) = &mut text.glow {
+        color.retheme(colors);
+    }
 }
 
 /// A chart's colours that follow a theme reference (series, points, markers, labels, axes, gridlines, title, legend, areas).
@@ -475,6 +478,9 @@ fn retheme_chart(chart: &mut crate::chart::Chart, colors: &[(String, Rgb)]) {
     retheme_stroke(&mut chart.border, colors);
     retheme_fill(&mut chart.plot_background, colors);
     retheme_stroke(&mut chart.plot_border, colors);
+    if let Some(shadow) = &mut chart.plot_outer_shadow {
+        shadow.color.retheme(colors);
+    }
 }
 
 fn retheme_shape(shape: &mut Shape, colors: &[(String, Rgb)]) {

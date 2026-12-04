@@ -781,6 +781,7 @@ impl SlideEditor {
                             overlay: Some(false),
                             layout: None,
                             text: ChartText { size: 900, ..ChartText::default() },
+                            use_series_names: false,
                             hidden: Vec::new(),
                         },
                     }
@@ -915,7 +916,7 @@ impl SlideEditor {
                     };
                     match c.legend.take() {
                         Some(l) => Legend { source_position: Some(p), side, layout: None, ..l },
-                        None => Legend { source_position: Some(p), side, overlay: Some(false), layout: None, text: ChartText { size: 900, ..ChartText::default() }, hidden: Vec::new() },
+                        None => Legend { source_position: Some(p), side, overlay: Some(false), layout: None, text: ChartText { size: 900, ..ChartText::default() }, use_series_names: false, hidden: Vec::new() },
                     }
                 })
             },
@@ -1707,7 +1708,7 @@ impl SlideEditor {
                     if g.three_d.is_some() {
                         let is_pie = matches!(g.kind, ibis_doc_model::ChartType::Pie { .. });
                         g.three_d = Some(if is_pie {
-                            ibis_doc_model::View3D { rot_x: 30, rot_y: 0, right_angle_axes: false, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 }
+                            ibis_doc_model::View3D { implicit: false, rot_x: 30, rot_y: 0, right_angle_axes: false, perspective: None, depth_percent: 100, height_percent: None, series_in_depth: true, gap_depth: 150 }
                         } else {
                             ibis_doc_model::View3D::default()
                         });

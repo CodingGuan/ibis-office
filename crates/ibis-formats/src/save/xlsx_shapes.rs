@@ -201,6 +201,7 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
                     overlay: Some(false),
                     layout: None,
                     text: after.legend.as_ref().map(|l| l.text.clone()).unwrap_or_default(),
+                    use_series_names: false,
                     hidden: Vec::new(),
                 });
                 for g in &mut base.groups {

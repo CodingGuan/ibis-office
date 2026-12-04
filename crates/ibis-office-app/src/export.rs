@@ -1556,8 +1556,78 @@ fn notes_texts(presentation: &Presentation, numbers: &[usize], options: &Options
 
 /// The pages as `options` say: PNG pictures and the picture PDF are written to `options.out_dir` (not in the browser); the vector
 /// PDF is returned, for the caller to write (the file, or the browser's download or the host's storage).
-pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Result<Rendered, String> {
+pub(crate) fn render(presentation: Presentation, options: &Options) -> Result<Rendered, String> {
+    let mut lap_at = crate::clock::Instant::now();
+    #[cfg(not(target_family = "wasm"))]
+    let (_platform, mut cx) = headless_app();
+    #[cfg(target_family = "wasm")]
+    let mut cx = headless_app()?;
+    lap("headless app", &mut lap_at);
+    render_in_context(presentation, options, PngCapture::Native, &mut cx)
+}
+
+/// Draw a standalone object using the HTML export's text system. Word charts use finer coverage samples.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn export_object_png(
+    presentation: Presentation,
+    options: &Options,
+    capture: PngCapture,
+    cx: &mut HeadlessAppContext,
+) -> Result<(), String> {
+    debug_assert!(options.format == Format::Png);
+    render_in_context(presentation, options, capture, cx).map(|_| ())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PngCapture {
+    Native,
+    Sampled,
+    SampledWithAlpha,
+}
+
+fn average_png_samples(capture: &image::RgbaImage) -> image::RgbaImage {
+    image::RgbaImage::from_fn(capture.width() / 2, capture.height() / 2, |x, y| {
+        let (x, y) = (2 * x, 2 * y);
+        let block = [
+            capture.get_pixel(x, y),
+            capture.get_pixel(x + 1, y),
+            capture.get_pixel(x, y + 1),
+            capture.get_pixel(x + 1, y + 1),
+        ];
+        image::Rgba(std::array::from_fn(|channel| {
+            let sum: u16 = block.iter().map(|pixel| u16::from(pixel[channel])).sum();
+            ((sum + 2) / 4) as u8
+        }))
+    })
+}
+
+// The headless renderer captures an opaque page. The RGB difference between white and black
+// backdrops gives the uncovered fraction, and the black capture gives the premultiplied color.
+fn recover_transparency(white: &image::RgbaImage, mut black: image::RgbaImage) -> Result<image::RgbaImage, String> {
+    if white.dimensions() != black.dimensions() {
+        return Err("The transparency captures have different dimensions".into());
+    }
+    for (light, dark) in white.pixels().zip(black.pixels_mut()) {
+        let uncovered: u32 = (0..3).map(|i| u32::from(light[i].saturating_sub(dark[i]))).sum();
+        let alpha = 255 - (uncovered + 1) / 3;
+        *dark = if alpha == 0 {
+            image::Rgba([0, 0, 0, 0])
+        } else {
+            let channel = |i| ((u32::from(dark[i]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            image::Rgba([channel(0), channel(1), channel(2), alpha as u8])
+        };
+    }
+    Ok(black)
+}
+
+fn render_in_context(
+    mut presentation: Presentation,
+    options: &Options,
+    png_capture: PngCapture,
+    cx: &mut HeadlessAppContext,
+) -> Result<Rendered, String> {
     let mut pdf_writer = None;
+    let sampled_png = !matches!(png_capture, PngCapture::Native);
     // Pictures are drawn as a PDF rasterizer draws them (the coverage
     // tests' references): glyphs without macOS' font smoothing, which
     // thickens their stems (16 % more ink in PTXT; the screen keeps it, as
@@ -1565,11 +1635,6 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
     #[cfg(target_os = "macos")]
     gpui_macos::set_font_smoothing(false);
     let mut lap_at = crate::clock::Instant::now();
-    #[cfg(not(target_family = "wasm"))]
-    let (_platform, mut cx) = headless_app();
-    #[cfg(target_family = "wasm")]
-    let mut cx = headless_app()?;
-    lap("headless app", &mut lap_at);
     // Picture decoding runs on real threads.
     cx.allow_parking();
     // Sheets come out as Excel prints them, without grid lines.
@@ -1633,9 +1698,10 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
 
     // The renderer draws at the display's pixel density; size the window so
     // pictures come out `options.width` pixels wide.
-    let density = pixel_density(&mut cx)?;
+    let density = pixel_density(cx)?;
     crate::docx::art_border::set_device_scale(density);
-    let width = options.width.max(16) as f32 / density;
+    let minimum_width = if sampled_png { 1 } else { 16 };
+    let width = options.width.max(minimum_width) as f32 / density;
 
     lap("pictures, density", &mut lap_at);
     let mut pages = Vec::new();
@@ -1714,14 +1780,21 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
         if let Some(writer) = &mut vector
             && let Some((print, scale, sheet_pages)) = sheet_pages_with_text(&slide, area, titles, headings, sheet_text.get(&slide.id).map(Vec::as_slice).unwrap_or(&[]))
         {
-            print_sheet(&mut cx, writer, slide, &print, scale, &sheet_pages, titles, headings, density, &resources, &default_style, options.file_name.as_deref().unwrap_or(""), (sheet_pages_before, total_sheet_pages))?;
+            print_sheet(cx, writer, slide, &print, scale, &sheet_pages, titles, headings, density, &resources, &default_style, options.file_name.as_deref().unwrap_or(""), (sheet_pages_before, total_sheet_pages))?;
             sheet_pages_before += sheet_page_counts.get(position).copied().unwrap_or(0);
             continue;
         }
         // The renderer's textures reach 16 384 pixels; a longer sheet comes
         // out narrower.
-        let scale = (width / area.width as f32).min(16_000.0 / density / area.height as f32);
-        let window_size = gpui_kit::size(px((area.width as f32 * scale).round()), px((area.height as f32 * scale).round()));
+        const TEXTURE_LIMIT: f32 = 16_000.0;
+        let scale = (width / area.width as f32).min(TEXTURE_LIMIT / density / area.height as f32);
+        let grid = if sampled_png { density } else { 1.0 };
+        let window_dimension = |extent| px((extent as f32 * scale * grid).round().max(1.0) / grid);
+        let window_size = gpui_kit::size(window_dimension(area.width), window_dimension(area.height));
+        let longest_edge = f32::from(window_size.width).max(f32::from(window_size.height)) * density;
+        let samples = if sampled_png && 2.0 * longest_edge <= TEXTURE_LIMIT { 2.0 } else { 1.0 };
+        let window_size = gpui_kit::size(window_size.width * samples, window_size.height * samples);
+        let scale = scale * samples;
         let origin = (area.x as f32 * scale, area.y as f32 * scale);
         let hairline = if options.color == crate::export_print::PrintColor::BlackWhite { hairline_frames(&slide, scale, origin) } else { Vec::new() };
         let charts = chart_frames(&slide, scale, origin);
@@ -1830,19 +1903,35 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
             .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin, inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: shape_positions.clone() }))
             .map_err(|e| format!("Cannot create the window for drawing: {e}"))?;
         // Pictures decode asynchronously; draw until they have all arrived.
-        let mut image = None;
-        for _ in 0..4 {
-            cx.run_until_parked();
-            cx.update_window(window.into(), |_, window, _| window.refresh()).map_err(|e| e.to_string())?;
-            cx.run_until_parked();
-            image = Some(cx.capture_screenshot(window.into()).map_err(|e| format!("Cannot draw slide {number}: {e}"))?);
-        }
-        let mut image = image.expect("at least one capture");
+        let capture = |cx: &mut HeadlessAppContext| {
+            let mut image = None;
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update_window(window.into(), |_, window, _| window.refresh()).map_err(|e| e.to_string())?;
+                cx.run_until_parked();
+                image = Some(cx.capture_screenshot(window.into()).map_err(|e| format!("Cannot draw slide {number}: {e}"))?);
+            }
+            let image = image.expect("at least one capture");
+            Ok::<_, String>(if samples > 1.0 { average_png_samples(&image) } else { image })
+        };
+        let image = (|| {
+            let white = capture(cx)?;
+            if !matches!(png_capture, PngCapture::SampledWithAlpha) {
+                return Ok(white);
+            }
+            // Keep the window and its textures identical between the two backdrops.
+            cx.update(|app| window.update(app, |picture, _, cx| {
+                picture.slide.background = ibis_doc_model::Fill::Solid(ibis_doc_model::Color::BLACK);
+                cx.notify();
+            })).map_err(|e| e.to_string())?;
+            recover_transparency(&white, capture(cx)?)
+        })();
+        cx.update_window(window.into(), |_, window, _| window.remove_window()).ok();
+        let mut image = image?;
         crate::export_print::recolor(&mut image, options.color);
         if options.frame && options.handout.is_none() && !options.notes_pages && !options.outline_pages {
             crate::export_print::frame(&mut image);
         }
-        cx.update_window(window.into(), |_, window, _| window.remove_window()).ok();
         // if image.width() > options.width {
         //     image = image::imageops::crop_imm(&image, 0, 0, options.width, image.height()).to_image();
         // }
@@ -1885,7 +1974,7 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
         crate::render::chart_view::VECTOR_EXPORT.with(|v| v.set(false));
         if pages_asked {
             // The pages are laid out as the picture PDF's are, and made of the slides' records and the text's: the text stays text.
-            let mut layer = SlideTextLayer { cx: &mut cx, resources: resources.clone(), density, vector: true, last_baseline: None };
+            let mut layer = SlideTextLayer { cx, resources: resources.clone(), density, vector: true, last_baseline: None };
             let marks = &marks_with_numbers(options, &presentation, &numbers);
             let sizes: Vec<(f32, f32)> = slide_records.iter().map(|s| s.size_pt).collect();
             let canvas = |size| crate::export_print::VectorCanvas::new(size, &slide_records);
@@ -1911,15 +2000,15 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
         if options.outline_pages {
             // アウトライン: no pictures, the text of the slides.
             let text = outline_text(&presentation, &numbers);
-            pages = crate::export_print::outline_pages(&text, &options.handout_marks, &mut SlideTextLayer { cx: &mut cx, resources: resources.clone(), density, vector: false, last_baseline: None });
+            pages = crate::export_print::outline_pages(&text, &options.handout_marks, &mut SlideTextLayer { cx, resources: resources.clone(), density, vector: false, last_baseline: None });
         } else if options.notes_pages {
             let images: Vec<image::RgbaImage> = pages.into_iter().map(|(image, _)| image).collect();
             let notes = notes_texts(&presentation, &numbers, options);
-            pages = crate::export_print::notes_pages(&images, &notes, &options.handout_marks, &mut SlideTextLayer { cx: &mut cx, resources: resources.clone(), density, vector: false, last_baseline: None });
+            pages = crate::export_print::notes_pages(&images, &notes, &options.handout_marks, &mut SlideTextLayer { cx, resources: resources.clone(), density, vector: false, last_baseline: None });
         } else if let Some(per_page) = options.handout {
             // 配布資料: the slides' pictures put on pages.
             let images: Vec<image::RgbaImage> = pages.into_iter().map(|(image, _)| image).collect();
-            pages = crate::export_print::handouts(&images, per_page, options.frame, options.handout_landscape, &marks_with_numbers(options, &presentation, &numbers), &mut SlideTextLayer { cx: &mut cx, resources: resources.clone(), density, vector: false, last_baseline: None });
+            pages = crate::export_print::handouts(&images, per_page, options.frame, options.handout_landscape, &marks_with_numbers(options, &presentation, &numbers), &mut SlideTextLayer { cx, resources: resources.clone(), density, vector: false, last_baseline: None });
         }
         write_pdf(&path, &pages, options.paper.filter(|_| handout_paper(options).is_none()).map(|p| (p, options.fit_paper)))?;
         println!("{}", path.display());
@@ -2487,6 +2576,19 @@ mod pagination_tests;
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would shadow the standard one.
     use super::{page_spans, parse_slides, slide_numbers};
+
+    #[test]
+    fn png_sampling_averages_each_four_pixel_block() {
+        use image::{Rgba, RgbaImage};
+        let capture = RgbaImage::from_fn(6, 2, |x, y| {
+            Rgba([(x * 40 + y * 11) as u8, (y * 255) as u8, (x / 2 * 60) as u8, 255])
+        });
+
+        let png = super::average_png_samples(&capture);
+
+        assert_eq!(png.dimensions(), (3, 1));
+        assert_eq!(png.into_raw(), [26, 128, 0, 255, 106, 128, 60, 255, 186, 128, 120, 255]);
+    }
 
     /// GitHub #189: Excel 365 prints a shape anchored by two cells (`twoCellAnchor`) from its top-left cell to its bottom-right one
     /// (its PDF of a box of 6 rows of 15 pt: 82.8 pt tall where the rows print 13.8 pt), one anchored by one cell or absolutely at
