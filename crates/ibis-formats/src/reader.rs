@@ -923,6 +923,15 @@ pub(crate) fn read_diagram_drawing(package: &Package, theme: &Theme, theme_node:
             ShapeKind::Auto(auto) => {
                 if let Some(text) = auto.text.as_mut() {
                     text.font_lines = true;
+                    // SmartArt uses opposite quarter turns to lay out horizontal text
+                    // in the rotated shape's visual rectangle.
+                    if turned_sideways(shape.rotation)
+                        && shape.rotation.saturating_add(text.rotation).rem_euclid(21_600_000) == 0
+                        && !text.vertical && text.sideways == 0 && !shape.flip_h && !shape.flip_v
+                    {
+                        text.rotation = 0;
+                        text.upright = true;
+                    }
                 }
             }
             ShapeKind::TextBox(text) => text.font_lines = true,

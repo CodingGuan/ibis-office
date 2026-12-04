@@ -7569,6 +7569,21 @@ pub fn updated_fields_in_range(doc: &FlowDocument, range: Option<(FlowPos, FlowP
 /// As [`updated_fields_in_range`], with `include` giving the text an `INCLUDETEXT` field's instruction names (the file read by whoever
 /// has the file system; `None` to leave the result as it is).
 pub fn updated_fields_in_range_with(doc: &FlowDocument, range: Option<(FlowPos, FlowPos)>, now: Option<&crate::date_field::LocalTime>, include: Option<&dyn Fn(&str) -> Option<String>>) -> Vec<FlowCommand> {
+    refresh_fields(doc, range, now, include, false)
+}
+
+/// Automatic refresh on open or export honors stored cross-reference and caption chapter numbers unless the document requests an update.
+pub fn updated_fields_on_open(doc: &FlowDocument) -> Vec<FlowCommand> {
+    refresh_fields(doc, None, None, None, !doc.update_fields)
+}
+
+fn refresh_fields(
+    doc: &FlowDocument,
+    range: Option<(FlowPos, FlowPos)>,
+    now: Option<&crate::date_field::LocalTime>,
+    include: Option<&dyn Fn(&str) -> Option<String>>,
+    preserve_cached_numbers: bool,
+) -> Vec<FlowCommand> {
     use std::collections::HashMap;
     let ps = all_paragraphs(doc);
     let order: Vec<u32> = ps.iter().map(|p| p.id).collect();
@@ -7750,7 +7765,15 @@ pub fn updated_fields_in_range_with(doc: &FlowDocument, range: Option<(FlowPos, 
                         doc.noteref_text(eff_instruction).map(|v| crate::field_format::apply_instruction_text_switches(v, eff_instruction))
                     }
                 },
-                "STYLEREF" => doc.styleref_text_at(eff_instruction, Some(p.id)).map(|v| crate::field_format::apply_instruction_text_switches(v, eff_instruction)),
+                "STYLEREF" => {
+                    if preserve_cached_numbers && !shown.trim().is_empty()
+                        && words.iter().any(|word| word.eq_ignore_ascii_case(r"\s"))
+                    {
+                        continue;
+                    }
+                    doc.styleref_text_at(eff_instruction, Some(p.id))
+                        .map(|v| crate::field_format::apply_instruction_text_switches(v, eff_instruction))
+                },
                 "AUTHOR" => Some(crate::field_format::apply_instruction_text_switches(doc.author_text(eff_instruction), eff_instruction)),
                 "TITLE" => Some(crate::field_format::apply_instruction_text_switches(doc.title_text(eff_instruction), eff_instruction)),
                 "SUBJECT" => Some(crate::field_format::apply_instruction_text_switches(doc.subject_text(eff_instruction), eff_instruction)),

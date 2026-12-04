@@ -2167,10 +2167,36 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
         self.shape(drawing, rels)
     }
 
+    /// Some producers store a numbered drawing beside the data but omit the relationship.
+    /// Confirm that the cached shapes refer to this model before using the sibling part.
+    fn unlinked_smartart_drawing(&self, data_part: &str, model: &roxmltree::Document<'_>) -> Option<String> {
+        let (directory, name) = data_part.rsplit_once('/')?;
+        let number = name.strip_prefix("data")?.strip_suffix(".xml")?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let part = format!("{directory}/drawing{number}.xml");
+        let xml = self.package.read_xml(&part).ok()?;
+        let drawing = roxmltree::Document::parse(&xml).ok()?;
+        if drawing.root_element().tag_name().namespace() != Some("http://schemas.microsoft.com/office/drawing/2008/diagram")
+            || drawing.root_element().tag_name().name() != "drawing"
+        {
+            return None;
+        }
+        let points: std::collections::HashSet<_> = model.descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "pt")
+            .filter_map(|n| attr(n, "modelId"))
+            .collect();
+        drawing.descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "sp")
+            .filter_map(|n| attr(n, "modelId"))
+            .any(|id| points.contains(id))
+            .then_some(part)
+    }
+
     /// A SmartArt graphic (`a:graphicData` of the diagram URI): its frame (a placeholder of the graphic, which the page's pictures and its text are made from) and the
     /// shapes of the drawing Word keeps of it (`dsp:drawing`, the part its data part names by `dsp:dataModelExt`), read by the reader of a presentation's shapes and
-    /// floating where the frame is. The frame and the shapes are a group in `shape_groups` (the frame first). A graphic without a drawing (written by another program)
-    /// is not read.
+    /// floating where the frame is. The frame and the shapes are a group in `shape_groups` (the frame first).
     fn smartart(&mut self, drawing: Node, rels: &Rels) -> Vec<FlowRunKind> {
         let Some(holder) = elements(drawing).find(|n| matches!(n.tag_name().name(), "inline" | "anchor")) else { return Vec::new() };
         let Some(data) = holder.descendants().find(|n| n.is_element() && n.tag_name().name() == "graphicData") else { return Vec::new() };
@@ -2181,8 +2207,14 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
         let Some(rid) = ids.attributes().find(|a| a.name() == "dm" && a.namespace().is_some()).map(|a| a.value()) else { return Vec::new() };
         let Some(data_part) = rels.get(rid).filter(|r| !r.external).map(|r| r.target.clone()) else { return Vec::new() };
         let Ok(data_xml) = self.package.read_xml(&data_part) else { return Vec::new() };
-        let Some(drawing_rid) = data_xml.split("dataModelExt").nth(1).and_then(|s| s.split("relId=\"").nth(1)).and_then(|s| s.split('"').next()) else { return Vec::new() };
-        let Some(drawing_part) = rels.get(drawing_rid).filter(|r| !r.external && r.kind.ends_with("/diagramDrawing")).map(|r| r.target.clone()) else { return Vec::new() };
+        let Ok(model) = roxmltree::Document::parse(&data_xml) else { return Vec::new() };
+        let drawing_part = model.descendants().find(|n| n.is_element() && n.tag_name().name() == "dataModelExt")
+            .and_then(|n| attr(n, "relId"))
+            .and_then(|rid| rels.get(rid))
+            .filter(|r| !r.external && r.kind.ends_with("/diagramDrawing"))
+            .map(|r| r.target.clone())
+            .or_else(|| self.unlinked_smartart_drawing(&data_part, &model));
+        let Some(drawing_part) = drawing_part else { return Vec::new() };
 
         let extent = child(holder, "extent");
         let cx = extent.and_then(|e| e.attribute("cx")).and_then(|v| v.parse().ok()).unwrap_or(0i64);

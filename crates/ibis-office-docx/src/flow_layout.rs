@@ -2791,6 +2791,14 @@ impl<'r> Layouter<'r> {
         if t.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("HYPERLINK")) && t[9..].starts_with(char::is_whitespace) {
             return Some(self.doc.hyperlink_text(instruction.trim(), shown));
         }
+        // Chapter-number fields in captions keep the stored result until fields are updated.
+        let mut words = t.split_whitespace();
+        if !shown.is_empty()
+            && words.next().is_some_and(|word| word.eq_ignore_ascii_case("STYLEREF"))
+            && words.any(|word| word.eq_ignore_ascii_case(r"\s"))
+        {
+            return Some(shown.to_string());
+        }
         self.field_text(instruction, page_number)
     }
 
@@ -10232,7 +10240,7 @@ fn add_watermark(doc: &FlowDocument, pagination: &mut Pagination) {
 /// does so when it opens the document: a figure added at the front is not 1-1 twice). Not an edit: no undo step.
 pub fn update_fields_on_open(presentation: &mut ibis_doc_model::Presentation, res: &Resources) {
     let Some(doc) = presentation.flow.as_mut() else { return };
-    let commands = ibis_doc_model::flow_command::updated_fields(doc);
+    let commands = ibis_doc_model::flow_command::updated_fields_on_open(doc);
     if !commands.is_empty() {
         let doc = Arc::make_mut(doc);
         for command in commands {

@@ -168,3 +168,17 @@ fn the_shapes_of_a_smartart_graphic_placed_by_an_alignment_follow_its_frame() {
     assert_eq!(at.offset_x, 1_584_000, "from the frame's corner");
     assert_eq!(at.align_v, None);
 }
+
+#[test]
+fn smartart_reads_matching_cached_shapes_without_drawing_relationship() {
+    let data = ibis_formats::test_files::docx_with_smartart(&ibis_formats::blank_file(ibis_formats::Kind::Document).unwrap());
+    let mut package = ibis_ooxml::Package::open(data).unwrap();
+    let relationship = package.relationships("word/document.xml").unwrap().into_iter()
+        .find(|rel| rel.kind.ends_with("/diagramDrawing")).unwrap();
+    package.remove_relationship("word/document.xml", &relationship.id).unwrap();
+    let points: String = (0..3).map(|i| format!(r#"<dgm:pt modelId="{{0000000{i}-0000-0000-0000-000000000000}}"/>"#)).collect();
+    let model = format!(r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:ptLst>{points}</dgm:ptLst></dgm:dataModel>"#);
+    package.set_bytes("word/diagrams/data1.xml", model.into_bytes());
+    let doc = ibis_formats::open(package.save(ibis_ooxml::SaveOptions::default()).unwrap()).unwrap().presentation.flow.unwrap();
+    assert!(doc.shape_groups.iter().any(|group| group.children.len() == 4));
+}
