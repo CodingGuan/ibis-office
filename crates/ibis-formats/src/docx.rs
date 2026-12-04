@@ -356,8 +356,13 @@ fn para_format(ppr: Node, theme: &Theme) -> ParaFormat {
     if let Some(sp) = child(ppr, "spacing") {
         f.before = twips(sp, "before");
         f.after = twips(sp, "after");
-        f.before_lines = wattr(sp, "beforeLines").and_then(|v| v.parse::<i32>().ok());
-        f.after_lines = wattr(sp, "afterLines").and_then(|v| v.parse::<i32>().ok());
+        // Line-based paragraph spacing is nonnegative. Some DOCX files use
+        // i32::MIN for an unset value alongside valid twip spacing.
+        let spacing_lines = |name| {
+            wattr(sp, name).and_then(|v| v.parse::<i32>().ok()).filter(|&v| v >= 0)
+        };
+        f.before_lines = spacing_lines("beforeLines");
+        f.after_lines = spacing_lines("afterLines");
         // Word's automatic space is 14 pt.
         let auto = |name: &str| matches!(wattr(sp, name), Some("1" | "true" | "on"));
         if auto("beforeAutospacing") {
@@ -4623,6 +4628,19 @@ pub(crate) fn deobfuscate_font(data: &mut [u8], font_key: &str) -> bool {
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
+
+    #[test]
+    fn negative_spacing_in_lines_keeps_twip_spacing() {
+        let xml = r#"<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:spacing w:before="240" w:after="120" w:beforeLines="-2147483648" w:afterLines="-2147483648"/>
+        </w:pPr>"#;
+        let doc = Document::parse(xml).unwrap();
+        let format = para_format(doc.root_element(), &Theme::default());
+        assert_eq!(format.before_lines, None);
+        assert_eq!(format.after_lines, None);
+        assert_eq!(format.before, Some(240 * EMU_PER_TWIP));
+        assert_eq!(format.after, Some(120 * EMU_PER_TWIP));
+    }
 
     #[test]
     fn a_document_without_settings_does_not_compress_punctuation() {
