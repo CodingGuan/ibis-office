@@ -17,7 +17,7 @@ export const IBISOFFICE_HOST_PROTOCOL = 1 as const;
 
 export interface IbisOfficeOptions {
   /** The display language. Default 'auto' (the browser's). */
-  locale?: 'ja' | 'en' | 'auto';
+  locale?: 'ja' | 'en' | 'zh-CN' | 'auto';
   /** The colour scheme. Default 'auto' (the OS's). */
   theme?: 'light' | 'dark' | 'auto';
   /** The menu bar, the toolbar, the close button and the like. */

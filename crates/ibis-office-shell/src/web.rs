@@ -26,6 +26,14 @@ extern "C" {
     /// resolves to `{ name, bytes }`, or to `null` when cancelled.
     #[wasm_bindgen(catch, js_name = ibisOfficePickFile)]
     fn pick_file_js() -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(js_name = ibisOfficeRecentEnabled)]
+    pub(crate) fn recent_enabled() -> bool;
+    #[wasm_bindgen(catch, js_name = ibisOfficeRecentList)]
+    fn recent_list_js() -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(catch, js_name = ibisOfficeRecentOpen)]
+    fn recent_open_js(name: &str) -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(js_name = ibisOfficeRecentRemember)]
+    pub(crate) fn remember_recent(name: &str, bytes: &[u8]);
 }
 
 #[wasm_bindgen]
@@ -78,16 +86,17 @@ pub(crate) async fn icc_load() -> Result<Option<(String, Vec<u8>)>, String> {
 
 /// Let the user choose a file; its name and contents, or `None` if cancelled.
 pub async fn pick_file() -> Result<Option<(String, Vec<u8>)>, String> {
-    let describe = |err: JsValue| err.as_string().unwrap_or_else(|| format!("{err:?}"));
-    let promise = pick_file_js().map_err(describe)?;
-    let value = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(describe)?;
-    if value.is_null() || value.is_undefined() {
-        return Ok(None);
-    }
-    let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).map_err(describe);
-    let name = field("name")?.as_string().unwrap_or_default();
-    let bytes = js_sys::Uint8Array::new(&field("bytes")?).to_vec();
-    Ok(Some((name, bytes)))
+    named_bytes(pick_file_js()).await
+}
+
+pub(crate) async fn open_recent(name: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+    named_bytes(recent_open_js(name)).await
+}
+
+pub(crate) async fn recent_names() -> Vec<String> {
+    let Ok(promise) = recent_list_js() else { return Vec::new() };
+    let Ok(names) = wasm_bindgen_futures::JsFuture::from(promise).await else { return Vec::new() };
+    js_sys::Array::from(&names).iter().filter_map(|name| name.as_string()).collect()
 }
 
 // ---- The downloadable fonts (セットアップ; shell/font_setup.rs) ------------------------------------------------------------

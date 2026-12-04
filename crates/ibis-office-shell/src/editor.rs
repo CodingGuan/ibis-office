@@ -479,6 +479,8 @@ pub struct SlideEditor {
     pub(crate) closed: u32,
     #[cfg(target_family = "wasm")]
     web_open_generation: u64,
+    #[cfg(target_family = "wasm")]
+    pub(crate) web_recent_names: Option<Vec<String>>,
     /// An empty document stands in for the file being read (`begin_loading`).
     pub loading: bool,
     /// What only the open document's format has (see `shell/format.rs`).
@@ -878,6 +880,8 @@ impl SlideEditor {
             closed: 0,
             #[cfg(target_family = "wasm")]
             web_open_generation: 0,
+            #[cfg(target_family = "wasm")]
+            web_recent_names: None,
             loading: false,
             format,
             format_prefs: crate::format::drivers().iter().map(|(_, driver)| driver.new_prefs()).collect(),
@@ -1384,22 +1388,32 @@ impl SlideEditor {
             // holds the page while it runs.
             cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
             let is_jtd = name.rsplit_once('.').is_some_and(|(_, ext)| ibis_jtd::is_extension(ext)) || ibis_jtd::is_jtd(&data);
+            let remember = !initial && crate::web::recent_enabled();
             if is_jtd {
                 let result = crate::jtd_preview::read(&data);
                 this.update_in(cx, |this, window, cx| {
                     if this.closed != closed || this.web_open_generation != generation { return; }
                     match result {
-                        Ok((presentation, gallery)) => this.load_jtd(presentation, name, data, gallery, window, cx),
+                        Ok((presentation, gallery)) => {
+                            if remember {
+                                crate::web::remember_recent(&name, &data);
+                            }
+                            this.load_jtd(presentation, name, data, gallery, window, cx);
+                        }
                         Err(err) => this.fail_loading(crate::i18n::format("file.open-failed", &[("name", &name), ("error", &err)]), cx),
                     }
                 }).ok();
                 return;
             }
+            let snapshot = remember.then(|| data.clone());
             let result = crate::fixed_layout::open_any(&name, data);
             this.update_in(cx, |this, window, cx| match result {
                 // Closed (ファイル > 閉じる) while it was read.
                 _ if this.closed != closed || this.web_open_generation != generation => {}
                 Ok(opened) => {
+                    if let Some(bytes) = snapshot {
+                        crate::web::remember_recent(&name, &bytes);
+                    }
                     this.apply_opened(name, opened, window, cx);
                     // A file of local storage is not the host's: the host lets go of the one before.
                     if crate::host::is_connected() {
@@ -1829,6 +1843,10 @@ impl SlideEditor {
         self.file_id = 0;
         self.window_number = None;
         window.set_window_title(&crate::start_view::start_title());
+        #[cfg(target_family = "wasm")]
+        {
+            self.web_recent_names = None;
+        }
         // The file just closed is first, as other windows may have opened
         // files since this one's list was read.
         #[cfg(not(target_family = "wasm"))]
@@ -4583,6 +4601,8 @@ impl SlideEditor {
                 closed: _,
                 #[cfg(target_family = "wasm")]
                 web_open_generation: _,
+                #[cfg(target_family = "wasm")]
+                web_recent_names: _,
                 loading: _,
                 format,
                 format_prefs: _,

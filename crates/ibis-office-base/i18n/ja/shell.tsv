@@ -180,6 +180,8 @@ start.select	選択
 start.open	開く…
 start.recent	最近開いたファイル
 start.recent-none	最近開いたファイルはありません
+start.web-recent	最近開いたファイル
+start.recent-unavailable	最近開いたファイルを読み込めませんでした。
 start.request	協力のお願い
 start.request-body	ibisOffice は無料のオフィス スイートです。Word・Excel・PowerPoint のファイルを、描画のレイアウトの精度とファイルの構造の互換性の両方で、完全に正確に扱えることを目標にしています。
 start.request-report	不具合やご要望がありましたら、{link} で報告していただけると幸いです。

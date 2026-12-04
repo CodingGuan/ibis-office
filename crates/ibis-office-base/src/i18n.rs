@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) ibis inc.
 // Additional terms under AGPL-3.0 section 7(b): see NOTICE.
-//! The UI's language: Japanese or English (#8). The words are kept in
-//! tables, one per language, in `crates/ibis-office-base/i18n/` (`ja.tsv`,
-//! `en.tsv`: a key, a tab and the text, per line), not in the source: the
-//! code asks for a key (a menu item's id, such as `file.save`) and gets the
-//! text of the language shown, the Japanese one if the language's table has
-//! none, the key itself if neither has.
-//!
-//! The language is the user's choice (ツール > 設定… > 一般 > 言語), saved with
-//! the app's settings (`settings.rs`), or by default the system's: Japanese
-//! if the user's first preferred language is Japanese, else English.
+//! UI translations are stored as key/text pairs under `i18n/<language>/`.
+//! Simplified Chinese falls back to English, and English falls back to Japanese.
+//! The app saves the user's language preference in its settings.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -22,6 +15,7 @@ use gpui_kit::SharedString;
 pub enum Language {
     Japanese,
     English,
+    SimplifiedChinese,
 }
 
 /// What the user chose.
@@ -39,6 +33,7 @@ impl LanguageSetting {
             Self::System => "system",
             Self::Fixed(Language::Japanese) => "ja",
             Self::Fixed(Language::English) => "en",
+            Self::Fixed(Language::SimplifiedChinese) => "zh-CN",
         }
     }
 
@@ -46,6 +41,7 @@ impl LanguageSetting {
         match text.trim() {
             "ja" => Self::Fixed(Language::Japanese),
             "en" => Self::Fixed(Language::English),
+            "zh-CN" | "zh-Hans" => Self::Fixed(Language::SimplifiedChinese),
             _ => Self::System,
         }
     }
@@ -76,6 +72,14 @@ const EN: [&str; 7] = [
     include_str!("../i18n/en/medical.tsv"),
 ];
 
+const ZH_FILES: [&str; 4] = ["shell", "docx", "xlsx", "pptx"];
+const ZH: [&str; ZH_FILES.len()] = [
+    include_str!("../i18n/zh-CN/shell.tsv"),
+    include_str!("../i18n/zh-CN/docx.tsv"),
+    include_str!("../i18n/zh-CN/xlsx.tsv"),
+    include_str!("../i18n/zh-CN/pptx.tsv"),
+];
+
 fn rows(text: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
     text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).filter_map(|line| line.split_once('\t'))
 }
@@ -89,7 +93,17 @@ fn tables() -> &'static (HashMap<&'static str, &'static str>, HashMap<&'static s
     TABLES.get_or_init(|| (table(&JA), table(&EN)))
 }
 
-/// 0: not set yet (the setting is read at the first use), 1 Japanese, 2 English.
+fn translated(key: &str, language: Language) -> Option<&'static str> {
+    static CHINESE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    let (ja, en) = tables();
+    match language {
+        Language::Japanese => ja.get(key),
+        Language::English => en.get(key).or_else(|| ja.get(key)),
+        Language::SimplifiedChinese => CHINESE.get_or_init(|| table(&ZH)).get(key).or_else(|| en.get(key)).or_else(|| ja.get(key)),
+    }.copied()
+}
+
+/// 0 means the settings have not yet been read.
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 /// The language shown.
@@ -97,6 +111,7 @@ pub fn language() -> Language {
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::Japanese,
         2 => Language::English,
+        3 => Language::SimplifiedChinese,
         _ => {
             let language = resolve(crate::settings::get("app.language").map_or(LanguageSetting::System, |s| LanguageSetting::parse(&s)));
             set_language(language);
@@ -106,9 +121,14 @@ pub fn language() -> Language {
 }
 
 fn set_language(language: Language) {
-    CURRENT.store(if language == Language::Japanese { 1 } else { 2 }, Ordering::Relaxed);
+    let value = match language {
+        Language::Japanese => 1,
+        Language::English => 2,
+        Language::SimplifiedChinese => 3,
+    };
+    CURRENT.store(value, Ordering::Relaxed);
     // The names saved in documents follow the UI too (ibis-formats has no tables).
-    ibis_formats::set_english_names(language == Language::English);
+    ibis_formats::set_english_names(language != Language::Japanese);
 }
 
 /// The language a setting shows.
@@ -145,13 +165,11 @@ pub fn show(language: Language) {
 
 /// The text of `key` in the language shown.
 pub fn text(key: &str) -> SharedString {
-    let (ja, en) = tables();
-    let found = match language() {
-        Language::English => en.get(key).or_else(|| ja.get(key)),
-        Language::Japanese => ja.get(key),
-    };
+    let found = translated(key, language());
     #[cfg(feature = "scenarios")]
-    log::record(language() == Language::English, key, found.copied());
+    if language() != Language::SimplifiedChinese {
+        log::record(language() == Language::English, key, found);
+    }
     match found {
         Some(text) => match localize_keys(text, cfg!(target_os = "macos")) {
             std::borrow::Cow::Borrowed(_) => SharedString::new_static(text),
@@ -164,11 +182,7 @@ pub fn text(key: &str) -> SharedString {
 /// The words of `key` if the tables have them (nothing otherwise: no record of a miss, no key given back as the words). For a
 /// screen that tries more than one key for a command's name.
 pub fn lookup_words(key: &str) -> Option<SharedString> {
-    let (ja, en) = tables();
-    let found = match language() {
-        Language::English => en.get(key).or_else(|| ja.get(key)),
-        Language::Japanese => ja.get(key),
-    }?;
+    let found = translated(key, language())?;
     Some(SharedString::from(localize_keys(found, cfg!(target_os = "macos")).into_owned()))
 }
 
@@ -347,12 +361,7 @@ pub fn is_known_id(text: &str) -> bool {
 /// The text of `key` in the language shown, if the tables have it (nothing is logged for a miss: the access letters are looked up for
 /// every menu line, most of which have none).
 pub fn lookup(key: &str) -> Option<&'static str> {
-    let (ja, en) = tables();
-    match language() {
-        Language::English => en.get(key).or_else(|| ja.get(key)),
-        Language::Japanese => ja.get(key),
-    }
-    .copied()
+    translated(key, language())
 }
 
 /// Whether the tables have `key` (the code's own labels are used for
@@ -362,11 +371,20 @@ pub fn has(key: &str) -> bool {
     tables().0.contains_key(key)
 }
 
-/// The system's language: Japanese if the user's first preferred language
-/// is, else English.
+/// The system's language follows its first preferred language.
 pub fn system_language() -> Language {
-    match preferred_languages().first() {
-        Some(tag) if tag.to_ascii_lowercase().starts_with("ja") => Language::Japanese,
+    language_for_tag(preferred_languages().first().map_or("", String::as_str))
+}
+
+fn language_for_tag(tag: &str) -> Language {
+    let normalized = tag.to_ascii_lowercase();
+    let mut subtags = normalized.split('-');
+    match subtags.next() {
+        Some("ja") => Language::Japanese,
+        Some("zh") => match subtags.next() {
+            None | Some("hans" | "cn" | "sg") => Language::SimplifiedChinese,
+            _ => Language::English,
+        },
         _ => Language::English,
     }
 }
@@ -469,7 +487,7 @@ mod web {
 
 #[cfg(test)]
 mod tests {
-    use super::{EN, FILES, JA, localize_keys, rows};
+    use super::{EN, FILES, JA, Language, LanguageSetting, ZH, ZH_FILES, language_for_tag, localize_keys, rows, tables, translated};
 
     /// GitHub issue #150: the Mac's marks become Ctrl, Alt and Shift off the Mac, in a shortcut alone and in a sentence.
     #[test]
@@ -534,18 +552,41 @@ mod tests {
         assert!(missing.is_empty(), "ids asked for but not in both tables:\n{}", missing.join("\n"));
     }
 
+    #[test]
+    fn simplified_chinese_uses_translations_and_english_fallback() {
+        let chinese = Language::SimplifiedChinese;
+        assert_eq!(LanguageSetting::parse(LanguageSetting::Fixed(chinese).as_str()), LanguageSetting::Fixed(chinese));
+        for tag in ["zh", "zh-CN", "zh-SG", "zh-Hans", "ZH-hans-CN"] {
+            assert_eq!(language_for_tag(tag), chinese);
+        }
+        for tag in ["zh-TW", "zh-HK", "zh-Hant", "en-US"] {
+            assert_eq!(language_for_tag(tag), Language::English);
+        }
+        assert_eq!(language_for_tag("ja-JP"), Language::Japanese);
+        assert_eq!(translated("menu.file", chinese), Some("文件"));
+        assert_eq!(translated("_shell.bold", chinese), Some("加粗"));
+        assert_eq!(translated("xlsx.freeze-panes", chinese), Some("冻结窗格"));
+        assert_eq!(translated("pptx.text.columns", chinese), Some("分栏"));
+        assert_eq!(translated("compare.no-law-body", chinese), translated("compare.no-law-body", Language::English));
+
+        let (_, english) = tables();
+        for (key, value) in ZH.iter().flat_map(|file| rows(file)) {
+            assert!(!value.is_empty() && english.contains_key(key), "invalid Chinese entry: {key}");
+        }
+    }
+
     /// Each folder holds the files listed, and no key is in two of them.
     #[test]
     fn tables_are_split_by_owner_without_repeats() {
-        for (language, files) in [("ja", &JA), ("en", &EN)] {
+        for (language, owners, files) in [("ja", &FILES[..], &JA[..]), ("en", &FILES[..], &EN[..]), ("zh-CN", &ZH_FILES[..], &ZH[..])] {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("i18n").join(language);
             let mut found: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".tsv").map(str::to_string)).collect();
             found.sort();
-            let mut listed: Vec<String> = FILES.iter().map(|f| f.to_string()).collect();
+            let mut listed: Vec<String> = owners.iter().map(|f| f.to_string()).collect();
             listed.sort();
             assert_eq!(found, listed, "the files of i18n/{language} and FILES in i18n.rs");
             let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-            for (name, text) in FILES.iter().zip(files.iter()) {
+            for (name, text) in owners.iter().zip(files.iter()) {
                 for (key, _) in rows(text) {
                     if let Some(other) = seen.insert(key, name) {
                         panic!("{language}: the key {key:?} is in both {other}.tsv and {name}.tsv");

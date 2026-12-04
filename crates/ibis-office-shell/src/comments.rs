@@ -152,7 +152,7 @@ pub fn comment_date_label(raw: &str) -> String {
     let (y, m, day) = (d[0], d[1], d[2]);
     let day_text = match crate::i18n::language() {
         crate::i18n::Language::English => format!("{m}/{day}/{y}"),
-        crate::i18n::Language::Japanese => format!("{y}/{m}/{day}"),
+        crate::i18n::Language::Japanese | crate::i18n::Language::SimplifiedChinese => format!("{y}/{m}/{day}"),
     };
     let mut hm = time.split(':');
     match (hm.next().filter(|h| !h.is_empty()), hm.next()) {

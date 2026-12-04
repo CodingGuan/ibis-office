@@ -717,6 +717,8 @@ start.select	Select
 start.open	Open…
 start.recent	Recent Files
 start.recent-none	No Recent Files
+start.web-recent	Recently opened
+start.recent-unavailable	This recent file is no longer available.
 start.request	We Need Your Help
 start.request-body	ibisOffice is a free office suite. Its goal is complete accuracy with Word, Excel and PowerPoint files, both in the layout of what it draws and in the compatibility of the file structure.
 start.request-report	If you find a bug or have a request, we would be grateful if you could report it on {link}.

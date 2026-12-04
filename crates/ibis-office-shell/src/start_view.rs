@@ -3,8 +3,7 @@
 // Additional terms under AGPL-3.0 section 7(b): see NOTICE.
 //! The start view (スタート画面), shown while no file is open (at launch,
 //! and after ファイル > 閉じる): 新規作成 (an empty document, workbook or
-//! presentation), 選択 (開く…) and, on the desktop, the recently opened
-//! files.
+//! presentation), 選択 (開く…) and recently opened files.
 
 use gpui_kit::component::ActiveTheme as _;
 #[cfg(not(target_family = "wasm"))]
@@ -24,7 +23,6 @@ const LINK_COLOR: u32 = 0x0f6cbd;
 /// Width of the column of the start view, in pixels.
 const COLUMN_WIDTH: f32 = 560.0;
 /// Height of one row of the recent files list, in pixels.
-#[cfg(not(target_family = "wasm"))]
 const RECENT_ROW_HEIGHT: f32 = 44.0;
 /// Space left under the recent files list, to the bottom of the window, in
 /// pixels; also the space above each section's title.
@@ -112,7 +110,7 @@ fn request_panel(muted: Hsla) -> Div {
 
 impl SlideEditor {
     /// The white page under the title bar while no file is open.
-    pub(crate) fn render_start_view(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_start_view(&mut self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let open = div()
@@ -132,6 +130,24 @@ impl SlideEditor {
             .on_click(cx.listener(|this, _, window, cx| this.open_file(&Open, window, cx)));
         // The first badge's left edge under 新規作成's.
         let new_files = div().flex().gap_4().ml(px(BADGE_OVERHANG - TILE_PADDING)).children(crate::format::creatable_infos().into_iter().map(|(kind, info)| self.new_file_tile(kind, info.extension, info.new_badge_color, cx)));
+        let side = v_flex()
+            .when(!narrow, |d| d.w(px(REQUEST_WIDTH)).min_w(px(REQUEST_MIN_WIDTH)).flex_shrink(1.).mr(px(COLUMN_PADDING)))
+            .when(narrow, |d| d.w_full().flex_none().px(px(COLUMN_PADDING)).pb(px(BOTTOM_MARGIN)));
+        #[cfg(target_family = "wasm")]
+        let web_history = crate::web::recent_enabled();
+        #[cfg(not(target_family = "wasm"))]
+        let web_history = false;
+        let side = if web_history {
+            #[cfg(target_family = "wasm")]
+            let side = self.web_recent_files(side, narrow, cx);
+            side
+        } else {
+            side.mt(px(BOTTOM_MARGIN)).gap_4()
+                .children(Self::update_button())
+                .child(crate::chrome::brand_logo("start-app-logo",REQUEST_WIDTH / crate::chrome::LOGO_ASPECT,true))
+                .child(Self::version_line(muted))
+                .child(request_panel(muted).w_full().mt_0().mr_0())
+        };
 
         div()
             .id("start-view")
@@ -147,7 +163,8 @@ impl SlideEditor {
             .child(
                 v_flex()
                     .when(!narrow, |d| d.w(px(COLUMN_WIDTH)).min_w(px(COLUMN_MIN_WIDTH)).flex_shrink(1.0).h_full())
-                    .when(narrow, |d| d.w_full().flex_none().min_h(px(400.)))
+                    .when(narrow, |d| d.w_full().flex_none())
+                    .when(narrow && !web_history, |d| d.min_h(px(400.)))
                     .px_8()
                     .pb(px(BOTTOM_MARGIN))
                     .child(section_title("start.new", BOTTOM_MARGIN, 0.0))
@@ -155,14 +172,14 @@ impl SlideEditor {
                     // The pages' padding (their hover) is part of the space above 選択.
                     .child(section_title("start.select", BOTTOM_MARGIN - TILE_PADDING, TITLE_GAP))
                     .child(div().flex().child(open))
-                    .map(|d| self.recent_files_list(d, cx))
+                    .map(|d| {
+                        #[cfg(not(target_family = "wasm"))]
+                        let d = self.recent_files_list(d, cx);
+                        d
+                    })
                     .when_some(self.status.clone(), |d, status| d.child(div().mt_3().text_sm().text_color(muted).child(status))),
             )
-            .child(v_flex().when(!narrow, |d| d.w(px(REQUEST_WIDTH)).min_w(px(REQUEST_MIN_WIDTH)).flex_shrink(1.).mr(px(COLUMN_PADDING))).when(narrow, |d| d.w_full().flex_none().px(px(COLUMN_PADDING)).pb(px(BOTTOM_MARGIN))).mt(px(BOTTOM_MARGIN)).gap_4()
-                .children(Self::update_button())
-                .child(crate::chrome::brand_logo("start-app-logo",REQUEST_WIDTH / crate::chrome::LOGO_ASPECT,true))
-                .child(Self::version_line(muted))
-                .child(request_panel(muted).w_full().mt_0().mr_0()))
+            .child(side)
     }
 
     /// 「ver.0.8.6」 under the logo, right-aligned, a little smaller than the body text.
@@ -349,9 +366,55 @@ impl SlideEditor {
         )
     }
 
-    /// The browser gives no file paths to reopen, so the web build has no history.
     #[cfg(target_family = "wasm")]
-    fn recent_files_list(&self, column: Div, _: &mut Context<Self>) -> Div {
+    fn web_recent_files(&mut self, column: Div, narrow: bool, cx: &mut Context<Self>) -> Div {
+        if self.web_recent_names.is_none() {
+            self.web_recent_names = Some(Vec::new());
+            cx.spawn(async |this, cx| {
+                let names = crate::web::recent_names().await;
+                this.update(cx, |this, cx| {
+                    this.web_recent_names = Some(names);
+                    cx.notify();
+                }).ok();
+            }).detach();
+        }
+        let theme = cx.theme();
+        let (border, hover, muted) = (theme.border, theme.muted, theme.muted_foreground);
+        let names = self.web_recent_names.as_deref().unwrap_or_default();
+        let rows = names.iter().enumerate().map(|(index, name)| {
+            let name = name.clone();
+            div().id(("web-recent-file", index))
+                .w_full().h(px(RECENT_ROW_HEIGHT)).flex_shrink_0()
+                .px_3().flex().items_center().border_b_1().border_color(border)
+                .cursor_pointer().hover(move |s| s.bg(hover))
+                .child(div().min_w_0().text_sm().truncate().child(SharedString::from(name.clone())))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let name = name.clone();
+                    let closed = this.closed;
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = crate::web::open_recent(&name).await;
+                        this.update_in(cx, |this, window, cx| {
+                            if this.has_document || this.closed != closed { return; }
+                            match result {
+                                Ok(Some((name, bytes))) => this.open_web_bytes(name, bytes, false, window, cx),
+                                Ok(None) => {
+                                    this.web_recent_names = None;
+                                    this.set_status(crate::i18n::text("start.recent-unavailable").to_string(), cx);
+                                }
+                                Err(error) => this.set_status(crate::i18n::format("file.open-failed", &[("name", &name), ("error", &error)]), cx),
+                            }
+                        }).ok();
+                    }).detach();
+                }))
+        });
         column
+            .when(!narrow, |d| d.h_full().min_h_0().pb(px(BOTTOM_MARGIN)))
+            .child(section_title("start.web-recent", if narrow { 0. } else { BOTTOM_MARGIN }, TITLE_GAP))
+            .child(div().id("web-recent-files").w_full().border_1().border_color(border).rounded_sm()
+                .flex().flex_col()
+                .when(!narrow, |d| d.min_h_0().overflow_y_scroll())
+                .when(names.is_empty(), |d| d.child(div().h(px(RECENT_ROW_HEIGHT)).px_3().flex().items_center()
+                    .text_sm().text_color(muted).child(crate::i18n::text("start.recent-none"))))
+                .children(rows))
     }
 }

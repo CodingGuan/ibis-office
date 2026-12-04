@@ -1305,10 +1305,11 @@ mod js_host {
     pub fn set_host_mode(options: JsValue, capabilities: Vec<String>) {
         // The page's storage is the host's: the settings are kept in memory only, and the language is the host's (`locale`) when it gave one.
         ibis_office_base::settings::use_memory_only();
-        match get_string(&options, "locale").as_deref() {
-            Some("ja") => ibis_office_base::i18n::set_setting(ibis_office_base::i18n::LanguageSetting::Fixed(ibis_office_base::i18n::Language::Japanese)),
-            Some("en") => ibis_office_base::i18n::set_setting(ibis_office_base::i18n::LanguageSetting::Fixed(ibis_office_base::i18n::Language::English)),
-            _ => {}
+        if let Some(locale) = get_string(&options, "locale") {
+            use ibis_office_base::i18n::{self, LanguageSetting};
+            if let setting @ LanguageSetting::Fixed(_) = LanguageSetting::parse(&locale) {
+                i18n::set_setting(setting);
+            }
         }
         install(Rc::new(JsHost), HostCapabilities::from_names(capabilities.iter().map(String::as_str)), options_of(&options));
     }

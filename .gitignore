@@ -3,6 +3,7 @@
 /www/assets
 /www/*.js
 /www/*.d.ts
+/www/build-info.ts
 /node_modules
 /test/private/
 __pycache__/

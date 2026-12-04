@@ -62,6 +62,10 @@ declare global {
   interface Window {
     /** Called from Rust for ファイル → 開く. */
     ibisOfficePickFile: () => Promise<PickedFile | null>;
+    ibisOfficeRecentEnabled: () => boolean;
+    ibisOfficeRecentList: () => Promise<string[]>;
+    ibisOfficeRecentOpen: (name: string) => Promise<PickedFile | null>;
+    ibisOfficeRecentRemember: (name: string, bytes: Uint8Array) => void;
     /** Called from Rust for the CMYK profile setting (ICC file picker, kept in IndexedDB). */
     ibisOfficePickIcc: () => Promise<PickedFile | null>;
     ibisOfficeIccSave: (name: string, bytes: Uint8Array) => void;
@@ -325,6 +329,48 @@ function settingsDb(): Promise<IDBDatabase> {
     open.onerror = () => reject(open.error);
     open.onsuccess = () => resolve(open.result);
   });
+}
+
+// Keep local snapshots separate from hosted documents and store their list
+// independently so showing the start screen never reads document contents.
+const recentListKey = 'recent-files';
+const recentFileKey = (name: string) => `recent-file:${name}`;
+const recentLimit = 10;
+let recentDb: Promise<IDBDatabase> | undefined;
+
+function openRecentDb(): Promise<IDBDatabase> {
+  recentDb ??= settingsDb().catch((error) => {
+    recentDb = undefined;
+    throw error;
+  });
+  return recentDb;
+}
+
+async function readRecent<T>(key: string): Promise<T | undefined> {
+  const db = await openRecentDb();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('files').objectStore('files').get(key);
+    request.onsuccess = () => resolve(request.result as T | undefined);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function rememberRecent(name: string, bytes: Uint8Array): void {
+  // The Rust slice is only valid during this call.
+  const snapshot = bytes.slice();
+  void openRecentDb().then((db) => {
+    const store = db.transaction('files', 'readwrite').objectStore('files');
+    const request = store.get(recentListKey);
+    request.onsuccess = () => {
+      const names = (request.result as string[] | undefined) ?? [];
+      const ordered = [name, ...names.filter((entry) => entry !== name)];
+      store.put(snapshot, recentFileKey(name));
+      store.put(ordered.slice(0, recentLimit), recentListKey);
+      for (const expired of ordered.slice(recentLimit)) {
+        store.delete(recentFileKey(expired));
+      }
+    };
+  }).catch(() => undefined);
 }
 
 function iccSave(name: string, bytes: Uint8Array): void {
@@ -707,6 +753,17 @@ function showStatus(text: string): void {
 }
 
 window.ibisOfficePickFile = () => pickFile();
+const recentEnabled = () => !hostLoader && window.parent === window;
+window.ibisOfficeRecentEnabled = recentEnabled;
+window.ibisOfficeRecentList = async () =>
+  recentEnabled() ? (await readRecent<string[]>(recentListKey)) ?? [] : [];
+window.ibisOfficeRecentOpen = async (name) => {
+  const bytes = recentEnabled() ? await readRecent<Uint8Array>(recentFileKey(name)) : undefined;
+  return bytes ? { name, bytes } : null;
+};
+window.ibisOfficeRecentRemember = (name, bytes) => {
+  if (recentEnabled()) rememberRecent(name, bytes);
+};
 window.ibisOfficePickIcc = pickIcc;
 window.ibisOfficeIccSave = iccSave;
 window.ibisOfficeIccForget = iccForget;

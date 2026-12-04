@@ -129,6 +129,7 @@ fn choice_label(setting: LanguageSetting) -> SharedString {
         LanguageSetting::System => i18n::text("settings.language.system"),
         // A language's own name, as systems list them.
         LanguageSetting::Fixed(Language::English) => "English".into(),
+        LanguageSetting::Fixed(Language::SimplifiedChinese) => "简体中文".into(),
         LanguageSetting::Fixed(Language::Japanese) => "日本語".into(), // i18n-ok（言語の自称（母語での表記）。English と並べて自称のまま。迷った：母語表記）
     }
 }
@@ -383,7 +384,7 @@ impl SlideEditor {
     /// 一般: the language, the scroll bars, the update check.
     fn settings_general(&self, editor: &WeakEntity<SlideEditor>, cx: &mut Context<Self>) -> Div {
         let current = i18n::setting();
-        let choices = [LanguageSetting::System, LanguageSetting::Fixed(Language::English), LanguageSetting::Fixed(Language::Japanese)];
+        let choices = [LanguageSetting::System, LanguageSetting::Fixed(Language::English), LanguageSetting::Fixed(Language::Japanese), LanguageSetting::Fixed(Language::SimplifiedChinese)];
         let items = choices
             .into_iter()
             .map(|choice| DropdownItem::new(choice_label(choice)).checked(choice == current).on_select(Rc::new(move |_, _, cx| choose_language(choice, cx))))
