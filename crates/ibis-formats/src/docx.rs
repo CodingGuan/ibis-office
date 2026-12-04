@@ -332,10 +332,12 @@ fn para_format(ppr: Node, theme: &Theme) -> ParaFormat {
                 .map(|v| (v / 100.0 * char_twips * EMU_PER_TWIP as f64).round() as i64)
         };
         let chars_val = |name: &str| -> Option<i32> {
-            wattr(ind, name).and_then(|v| v.parse::<i32>().ok()).filter(|v| *v != 0)
+            wattr(ind, name).and_then(|v| v.parse::<i32>().ok())
         };
-        f.left_chars = chars_val("leftChars").or_else(|| chars_val("startChars"));
-        f.right_chars = chars_val("rightChars").or_else(|| chars_val("endChars"));
+        let nonzero_chars = |name| chars_val(name).filter(|v| *v != 0);
+        f.left_chars = nonzero_chars("leftChars").or_else(|| nonzero_chars("startChars"));
+        f.right_chars = nonzero_chars("rightChars").or_else(|| nonzero_chars("endChars"));
+        // An explicit zero clears a character indent inherited from a style.
         f.first_line_chars = chars_val("hangingChars")
             .map(|v| -v)
             .or_else(|| chars_val("firstLineChars"));
@@ -4726,6 +4728,8 @@ mod namespace_tests {
               <w:p><w:r><w:t>Platform</w:t><w:br/><w:t>Continued</w:t></w:r></w:p>
               <w:p><w:pPr><w:ind w:firstLine="210" w:firstLineChars="250"/></w:pPr>
                 <w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>User</w:t></w:r></w:p>
+              <w:p><w:pPr><w:ind w:firstLine="0" w:firstLineChars="0"/></w:pPr>
+                <w:r><w:t>Manage shopping cart</w:t></w:r></w:p>
             </w:txbxContent></wps:txbx><wps:bodyPr/>
           </wps:wsp>
           <wps:wsp><wps:spPr><a:xfrm><a:off x="360000" y="72000"/><a:ext cx="180000" cy="180000"/></a:xfrm><a:prstGeom prst="ellipse"/></wps:spPr></wps:wsp>
@@ -4749,6 +4753,7 @@ mod namespace_tests {
         assert_eq!(paragraphs[0].indent, 210 * EMU_PER_TWIP);
         assert_eq!(paragraphs[1].indent, 0);
         assert_eq!(paragraphs[2].indent, 600 * EMU_PER_TWIP);
+        assert_eq!(paragraphs[3].indent, 0);
 
         let html = crate::docx_convert::export_html_with(flow, &|frame, members| {
             assert_eq!(frame.id, shapes[0].id);
