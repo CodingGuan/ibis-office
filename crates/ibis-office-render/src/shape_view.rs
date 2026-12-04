@@ -6503,6 +6503,7 @@ fn placeholder_element(container: Div, kind: &Placeholder, frame: EmuRect, scale
         Placeholder::Picture(MediaFormat::Wmf) => "_render.wmf-image-unsupported",
         Placeholder::Picture(_) => "_render.image-unsupported",
         Placeholder::Diagram => "",
+        Placeholder::DrawingCanvas => return container,
     };
     let side = frame.width.min(frame.height) as f32 * scale;
     container

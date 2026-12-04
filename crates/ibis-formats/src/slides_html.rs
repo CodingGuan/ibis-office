@@ -349,7 +349,7 @@ impl Page<'_> {
                 let name = match p {
                     Placeholder::Chart => &self.labels.chart,
                     Placeholder::Diagram => &self.labels.diagram,
-                    Placeholder::Table | Placeholder::Picture(_) => &self.labels.object,
+                    Placeholder::Table | Placeholder::Picture(_) | Placeholder::DrawingCanvas => &self.labels.object,
                 };
                 self.placeholder(out, if alt.is_empty() { name } else { alt });
             }

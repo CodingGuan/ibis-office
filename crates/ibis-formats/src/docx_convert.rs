@@ -1391,10 +1391,10 @@ pub fn shapes_needing_pictures(doc: &FlowDocument) -> Vec<ibis_doc_model::Shape>
     out
 }
 
-/// The shapes of the SmartArt graphic whose frame is `frame` (the group of `doc.shape_groups` that has it first): its drawing's shapes, in order.
-fn diagram_members(doc: &FlowDocument, frame: &ibis_doc_model::Shape) -> Vec<ibis_doc_model::Shape> {
+/// The drawing members of a SmartArt or drawing canvas frame, in document order.
+fn drawing_members(doc: &FlowDocument, frame: &ibis_doc_model::Shape) -> Vec<ibis_doc_model::Shape> {
     let Some(group) = doc.shape_groups.iter().find(|g| matches!(g.children.first(), Some(ibis_doc_model::GroupMember::Shape(id)) if *id == frame.id)) else { return Vec::new() };
-    let ids: Vec<ibis_doc_model::ShapeId> = group.children.iter().skip(1).filter_map(|m| if let ibis_doc_model::GroupMember::Shape(id) = m { Some(*id) } else { None }).collect();
+    let ids: std::collections::HashSet<_> = group.leaf_shape_ids().into_iter().skip(1).collect();
     let mut found = Vec::new();
     each_shape(doc, &mut |shape| {
         if ids.contains(&shape.id) {
@@ -1444,7 +1444,7 @@ pub fn export_html_with(doc: &FlowDocument, raster: Raster<'_>) -> String {
                     continue;
                 }
                 FlowRunKind::Shape(shape) if matches!(shape.kind, ibis_doc_model::ShapeKind::Chart(_) | ibis_doc_model::ShapeKind::Placeholder(_)) => {
-                    let members = if matches!(shape.kind, ibis_doc_model::ShapeKind::Placeholder(ibis_doc_model::Placeholder::Diagram)) { diagram_members(doc, shape) } else { Vec::new() };
+                    let members = if matches!(shape.kind, ibis_doc_model::ShapeKind::Placeholder(ibis_doc_model::Placeholder::Diagram | ibis_doc_model::Placeholder::DrawingCanvas)) { drawing_members(doc, shape) } else { Vec::new() };
                     if let Some(png) = raster(shape, &members) {
                         out.push_str("<img alt=\"");
                         out.push_str(&xml_escape(&shape_alt(shape, &members)));

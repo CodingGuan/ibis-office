@@ -2071,6 +2071,11 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
             return smartart;
         }
         if let Some(holder) = elements(drawing).find(|n| matches!(n.tag_name().name(), "inline" | "anchor"))
+            && let Some(canvas) = child(holder, "graphic").and_then(|g| child(g, "graphicData")).and_then(|d| child(d, "wpc"))
+        {
+            return self.drawing_canvas(holder, canvas, rels);
+        }
+        if let Some(holder) = elements(drawing).find(|n| matches!(n.tag_name().name(), "inline" | "anchor"))
             && let Some(wgp) = holder.descendants().find(|n| n.is_element() && n.tag_name().name() == "wgp")
         {
             let grouped = self.group_shapes(holder, wgp, rels);
@@ -2079,6 +2084,57 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
             }
         }
         self.drawing(drawing, rels).into_iter().collect()
+    }
+
+    // Canvas members share the drawing's DOCX source node and have their own ID scope.
+    fn drawing_canvas_id(&mut self) -> ShapeId {
+        ShapeId((1u64 << 31) + u64::from(self.new_id()))
+    }
+
+    fn drawing_canvas(&mut self, holder: Node, canvas: Node, rels: &Rels) -> Vec<FlowRunKind> {
+        let extent = child(holder, "extent");
+        let size = |name| extent.and_then(|e| attr(e, name)).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (w, h) = (size("cx"), size("cy"));
+        let anchor = Self::parse_floating_anchor(holder);
+        let doc_pr = child(holder, "docPr");
+        let id = self.drawing_canvas_id();
+        let (x, y) = anchor.as_ref().map_or((0, 0), |f| (f.offset_x, f.offset_y));
+        let mut frame = Shape::new(id, EmuRect::new(x, y, w, h), ShapeKind::Placeholder(ibis_doc_model::Placeholder::DrawingCanvas));
+        frame.floating = anchor.clone();
+        let mut runs = vec![FlowRunKind::Shape(Box::new(frame))];
+        let mut member_anchor = anchor.unwrap_or_else(|| ibis_doc_model::FloatingAnchor {
+            relative_h: "column".into(),
+            relative_v: "paragraph".into(),
+            relative_height: ibis_doc_model::FloatingAnchor::DEFAULT_RELATIVE_HEIGHT,
+            ..Default::default()
+        });
+        member_anchor.wrap = "none".into();
+        member_anchor.allow_overlap = true;
+        member_anchor.layout_in_cell = true;
+        member_anchor.align_h = None;
+        member_anchor.align_v = None;
+        let mut used_ids = std::collections::HashSet::from([id.0]);
+        let mut children = vec![ibis_doc_model::GroupMember::Shape(id)];
+        let colors = crate::theme::Colors::new(self.theme, None, &[]);
+        let fill = child(canvas, "bg").and_then(|bg| self.shape_fill(bg, None, &colors, rels)).unwrap_or(Fill::None);
+        let stroke = self.shape_stroke(child(canvas, "whole").and_then(|whole| child(whole, "ln")), None, &colors);
+        if !matches!(fill, Fill::None) || stroke.is_some() {
+            let background_id = self.drawing_canvas_id();
+            used_ids.insert(background_id.0);
+            let mut background = Shape::new(background_id, EmuRect::new(x, y, w, h), ShapeKind::Auto(AutoShape::new(ibis_doc_model::Geometry::Rect, fill, stroke)));
+            background.floating = Some(member_anchor.clone());
+            runs.push(FlowRunKind::Shape(Box::new(background)));
+            children.push(ibis_doc_model::GroupMember::Shape(background_id));
+        }
+        children.extend(self.group_members(canvas, [x, y, w, h], [0, 0, w, h], &member_anchor, rels, &mut used_ids, &mut runs, 0, true));
+        self.shape_groups.push(ibis_doc_model::ShapeGroup {
+            has_unmodelled_children: true,
+            soft_edge: None,
+            native_id: doc_pr.and_then(|n| attr(n, "id")).unwrap_or("").into(),
+            name: doc_pr.and_then(|n| attr(n, "name")).unwrap_or("").into(),
+            children,
+        });
+        runs
     }
 
     fn drawing(&mut self, drawing: Node, rels: &Rels) -> Option<FlowRunKind> {
@@ -2215,6 +2271,7 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
             &mut used_ids,
             &mut runs,
             0,
+            false,
         );
         if !members.is_empty() {
             self.shape_groups.push(ibis_doc_model::ShapeGroup {
@@ -2243,6 +2300,7 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
         used_ids: &mut std::collections::HashSet<u64>,
         runs: &mut Vec<FlowRunKind>,
         depth: u32,
+        canvas: bool,
     ) -> Vec<ibis_doc_model::GroupMember> {
         let [dest_x, dest_y, dest_cx, dest_cy] = dest;
         let [ch_x, ch_y, ch_cx, ch_cy] = child_space;
@@ -2265,13 +2323,16 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                         [num(off, "x").unwrap_or(ch_x), num(off, "y").unwrap_or(ch_y)],
                         [num(ext, "cx").unwrap_or(ch_cx), num(ext, "cy").unwrap_or(ch_cy)],
                     );
-                    let raw_id = child(node, "cNvPr")
+                    let native_id = child(node, "cNvPr")
                         .and_then(|d| attr(d, "id"))
                         .and_then(|v| v.parse::<u64>().ok())
-                        .filter(|&id| id > 0 && !used_ids.contains(&id))
-                        .unwrap_or_else(|| self.new_id() as u64);
-                    used_ids.insert(raw_id);
-                    let id = ShapeId(raw_id);
+                        .filter(|&id| id > 0 && !used_ids.contains(&id));
+                    let id = if canvas {
+                        self.drawing_canvas_id()
+                    } else {
+                        ShapeId(native_id.unwrap_or_else(|| self.new_id() as u64))
+                    };
+                    used_ids.insert(id.0);
                     let mut child_floating = base_floating.clone();
                     child_floating.offset_x = x;
                     child_floating.offset_y = y;
@@ -2297,13 +2358,16 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                         title: nv.and_then(|c| attr(c, "title")).unwrap_or("").to_string(),
                         description: nv.and_then(|c| attr(c, "descr")).unwrap_or("").to_string(),
                     };
-                    let raw_id = nv
+                    let native_id = nv
                         .and_then(|d| attr(d, "id"))
                         .and_then(|v| v.parse::<u64>().ok())
-                        .filter(|&id| id > 0 && !used_ids.contains(&id))
-                        .unwrap_or_else(|| self.new_id() as u64);
-                    used_ids.insert(raw_id);
-                    let id = ShapeId(raw_id);
+                        .filter(|&id| id > 0 && !used_ids.contains(&id));
+                    let id = if canvas {
+                        self.drawing_canvas_id()
+                    } else {
+                        ShapeId(native_id.unwrap_or_else(|| self.new_id() as u64))
+                    };
+                    used_ids.insert(id.0);
                     let mut child_floating = base_floating.clone();
                     child_floating.offset_x = x;
                     child_floating.offset_y = y;
@@ -2323,7 +2387,7 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                         num(ch_ext, "cx").unwrap_or(ext[0]),
                         num(ch_ext, "cy").unwrap_or(ext[1]),
                     ];
-                    let inner = self.group_members(node, inner_dest, inner_child, base_floating, rels, used_ids, runs, depth + 1);
+                    let inner = self.group_members(node, inner_dest, inner_child, base_floating, rels, used_ids, runs, depth + 1, canvas);
                     if !inner.is_empty() {
                         let nv = child(node, "cNvPr");
                         members.push(ibis_doc_model::GroupMember::Group(Box::new(ibis_doc_model::ShapeGroup {
@@ -3174,6 +3238,18 @@ fn parse_floating_anchor(holder: Node) -> Option<ibis_doc_model::FloatingAnchor>
             flush(&mut text, &mut current);
         }
         done.push(current);
+        // Word stores character indents in hundredths of a full-width character.
+        // Only the first line receives the indent, including when w:br splits the paragraph.
+        let first = &mut done[0];
+        first.indent = match para.first_line_chars {
+            Some(chars) if chars != 0 => {
+                let size = first.runs.first().and_then(|run| run.style.font_size)
+                    .or(end_style.font_size).unwrap_or(1050);
+                let twips = (f64::from(chars) * f64::from(size) / 500.0).round() as i64;
+                twips * EMU_PER_TWIP
+            }
+            _ => para.first_line.unwrap_or_default(),
+        };
         out.extend(done);
     }
 
@@ -4628,6 +4704,74 @@ pub(crate) fn deobfuscate_font(data: &mut [u8], font_key: &str) -> bool {
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
+
+    #[test]
+    fn drawing_canvas_reads_all_members() {
+        let source = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures/docx-form/k0086-word-made-styles.docx")).unwrap();
+        let mut package = ibis_ooxml::Package::open(source).unwrap();
+        package.set_bytes("word/styles.xml", br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+            <w:pPr><w:ind w:firstLineChars="100"/></w:pPr><w:rPr><w:sz w:val="21"/></w:rPr>
+          </w:style></w:styles>"#.to_vec());
+        package.set_bytes("word/document.xml", br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+          xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
+          xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+          xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+          <w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wpc"><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/>
+          <wp:docPr id="1" name="Canvas"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"><wpc:wpc>
+          <wps:wsp><wps:spPr><a:xfrm><a:off x="18000" y="36000"/><a:ext cx="180000" cy="180000"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr>
+            <wps:txbx><w:txbxContent>
+              <w:p><w:r><w:t>Platform</w:t><w:br/><w:t>Continued</w:t></w:r></w:p>
+              <w:p><w:pPr><w:ind w:firstLine="210" w:firstLineChars="250"/></w:pPr>
+                <w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>User</w:t></w:r></w:p>
+            </w:txbxContent></wps:txbx><wps:bodyPr/>
+          </wps:wsp>
+          <wps:wsp><wps:spPr><a:xfrm><a:off x="360000" y="72000"/><a:ext cx="180000" cy="180000"/></a:xfrm><a:prstGeom prst="ellipse"/></wps:spPr></wps:wsp>
+          </wpc:wpc></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>"#.to_vec());
+        let data = package.save(ibis_ooxml::SaveOptions::default()).unwrap();
+        let opened = crate::open(data).unwrap();
+        let flow = opened.presentation.flow.as_ref().unwrap();
+        let Block::Paragraph(p) = &flow.body[0] else { panic!("expected paragraph") };
+        let shapes: Vec<_> = p.runs.iter().filter_map(|r| match &r.kind {
+            FlowRunKind::Shape(shape) => Some(shape),
+            _ => None,
+        }).collect();
+        assert_eq!(shapes.len(), 3);
+        assert!(shapes[0].floating.is_none());
+        assert_eq!(shapes[0].frame, EmuRect::new(0, 0, 914400, 914400));
+        assert_eq!(shapes[1].frame, EmuRect::new(18000, 36000, 180000, 180000));
+        assert_eq!(shapes[2].frame, EmuRect::new(360000, 72000, 180000, 180000));
+
+        let ShapeKind::Auto(rect) = &shapes[1].kind else { panic!("expected rectangle") };
+        let paragraphs = &rect.text.as_ref().unwrap().paragraphs;
+        assert_eq!(paragraphs[0].indent, 210 * EMU_PER_TWIP);
+        assert_eq!(paragraphs[1].indent, 0);
+        assert_eq!(paragraphs[2].indent, 600 * EMU_PER_TWIP);
+
+        let html = crate::docx_convert::export_html_with(flow, &|frame, members| {
+            assert_eq!(frame.id, shapes[0].id);
+            assert_eq!(members.len(), 2);
+            Some(vec![1, 2, 3])
+        });
+        assert_eq!(html.matches("data:image/png;base64,AQID").count(), 1);
+
+        use ibis_doc_model::{Command, Document, FlowCommand, FlowPos};
+        let mut document = Document::new(opened.presentation.clone());
+        document.execute(vec![Command::Flow(FlowCommand::InsertText {
+            at: FlowPos::new(p.id, 0),
+            text: "Text before the canvas".into(),
+            format: None,
+        })]).unwrap();
+        let saved = opened.source.save(document.presentation(), crate::SaveOptions::default()).unwrap();
+        let saved_package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let xml = String::from_utf8(saved_package.read("word/document.xml").unwrap()).unwrap();
+        assert_eq!(xml.matches("<wpc:wpc>").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<mc:Fallback>").count(), 1);
+        let reopened = crate::read_docx(&saved).unwrap().flow.unwrap();
+        assert_eq!(reopened.shape_groups[0].leaf_shape_ids().len(), 3);
+    }
 
     #[test]
     fn negative_spacing_in_lines_keeps_twip_spacing() {

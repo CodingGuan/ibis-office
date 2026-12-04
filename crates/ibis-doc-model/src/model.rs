@@ -940,6 +940,8 @@ pub enum Placeholder {
     /// PowerPoint keeps of it (`dsp:drawing`) and attached to it; the frame
     /// draws nothing itself.
     Diagram,
+    /// A Word drawing canvas whose members are laid out relative to its frame.
+    DrawingCanvas,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1340,7 +1342,7 @@ impl Shape {
     pub fn picture_label(&self, members: &[Shape]) -> Option<String> {
         let text = match &self.kind {
             ShapeKind::Chart(chart) => chart.title.as_ref().map(|t| t.text.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default(),
-            ShapeKind::Placeholder(Placeholder::Diagram) => {
+            ShapeKind::Placeholder(Placeholder::Diagram | Placeholder::DrawingCanvas) => {
                 members.iter().filter_map(|m| m.text_body().map(|b| b.text().split_whitespace().collect::<Vec<_>>().join(" "))).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
             }
             _ => String::new(),

@@ -1251,13 +1251,18 @@ impl<'r> Layouter<'r> {
     /// The shapes of an inline SmartArt (`wp:inline`) lie where its frame does: the reader gives them offsets from their paragraph, but the frame sits in its line, at the
     /// baseline (and in the middle of the grids a line grid takes for it: `picture_grid_slack`), so each is moved to its offset from the frame's place (Word's PDF
     /// `docx-smartart-word-inline.pdf`: on an 18 pt grid the figure of 248.04 pt is in a line of 252 pt, and its shapes' text is 1.98 pt lower than the line's top gives).
-    fn inline_diagram_members(&self, pagination: &mut Pagination) {
+    fn position_drawing_members(&self, pagination: &mut Pagination) {
         for page in &mut pagination.pages {
             let frames: std::collections::HashMap<_, _> = page
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    Item::Shape { shape, y, .. } if shape.floating.is_none() && matches!(shape.kind, ibis_doc_model::ShapeKind::Placeholder(ibis_doc_model::Placeholder::Diagram)) => Some((shape.id, *y)),
+                    Item::Shape { shape, x, y, .. } => {
+                        use ibis_doc_model::{Placeholder, ShapeKind};
+                        let canvas = matches!(shape.kind, ShapeKind::Placeholder(Placeholder::DrawingCanvas));
+                        let inline_diagram = shape.floating.is_none() && matches!(shape.kind, ShapeKind::Placeholder(Placeholder::Diagram));
+                        (canvas || inline_diagram).then_some((shape.id, (canvas, *x, *y, shape.frame)))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1266,14 +1271,18 @@ impl<'r> Layouter<'r> {
             }
             for group in &self.doc.shape_groups {
                 let Some(ibis_doc_model::GroupMember::Shape(frame)) = group.children.first() else { continue };
-                let Some(&frame_y) = frames.get(frame) else { continue };
-                let members: std::collections::HashSet<_> = group.children.iter().skip(1).filter_map(|m| if let ibis_doc_model::GroupMember::Shape(id) = m { Some(*id) } else { None }).collect();
+                let Some(&(canvas, frame_x, frame_y, frame_rect)) = frames.get(frame) else { continue };
+                let members: std::collections::HashSet<_> = group.leaf_shape_ids().into_iter().skip(1).collect();
                 for item in &mut page.items {
-                    if let Item::Shape { shape, y, .. } = item
+                    if let Item::Shape { shape, x, y, .. } = item
                         && members.contains(&shape.id)
-                        && let Some(f) = &shape.floating
                     {
-                        *y = frame_y + pt(f.offset_y);
+                        if canvas {
+                            *x = frame_x + pt(shape.frame.x - frame_rect.x);
+                            *y = frame_y + pt(shape.frame.y - frame_rect.y);
+                        } else if let Some(f) = &shape.floating {
+                            *y = frame_y + pt(f.offset_y);
+                        }
                     }
                 }
             }
@@ -1307,7 +1316,7 @@ impl<'r> Layouter<'r> {
             .iter()
             .flat_map(|page| page.items.iter())
             .filter_map(|item| match item {
-                Item::Shape { shape, .. } if matches!(shape.kind, ibis_doc_model::ShapeKind::Placeholder(ibis_doc_model::Placeholder::Diagram)) => Some(shape.id),
+                Item::Shape { shape, .. } if matches!(shape.kind, ibis_doc_model::ShapeKind::Placeholder(ibis_doc_model::Placeholder::Diagram | ibis_doc_model::Placeholder::DrawingCanvas)) => Some(shape.id),
                 _ => None,
             })
             .collect();
@@ -1316,11 +1325,7 @@ impl<'r> Layouter<'r> {
             .shape_groups
             .iter()
             .filter(|g| matches!(g.children.first(), Some(ibis_doc_model::GroupMember::Shape(id)) if diagram_frames.contains(id)))
-            .flat_map(|g| g.children.iter().skip(1))
-            .filter_map(|m| match m {
-                ibis_doc_model::GroupMember::Shape(id) => Some(*id),
-                _ => None,
-            })
+            .flat_map(|g| g.leaf_shape_ids().into_iter().skip(1))
             .collect();
         for page in &mut pagination.pages {
             for item in &mut page.items {
@@ -10006,7 +10011,7 @@ fn paginate_whole(doc: &FlowDocument, res: &Resources) -> Pagination {
             comment_runs: map_comment_runs(doc),
         };
         let mut pagination = layouter.lay_out();
-        layouter.inline_diagram_members(&mut pagination);
+        layouter.position_drawing_members(&mut pagination);
         layouter.grid_text_boxes(&mut pagination);
         layouter.fit_text_boxes(&mut pagination);
         (pagination, layouter.page_anchors.take())

@@ -6691,7 +6691,7 @@ impl Writer<'_> {
                         let leaves = group.leaf_shape_ids();
                         if leaves.first().copied() == Some(shape.id) {
                             let node = if let Some(n) = original.filter(|&n| {
-                                self.doc.descendants(n).into_iter().any(|d| self.doc.is_element(d) && matches!(self.doc.local_name(d), "wgp" | "relIds"))
+                                self.doc.descendants(n).into_iter().any(|d| self.doc.is_element(d) && matches!(self.doc.local_name(d), "wgp" | "wpc" | "relIds"))
                             }) {
                                 self.doc.deep_clone(n)
                             } else {

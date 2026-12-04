@@ -2450,6 +2450,7 @@ pub(crate) fn layout_tsv(
             ShapeKind::Placeholder(Placeholder::Table) => ("table", String::new()),
             ShapeKind::Placeholder(Placeholder::Chart) => ("chart-unread", String::new()),
             ShapeKind::Placeholder(Placeholder::Diagram) => ("smartart", String::new()),
+            ShapeKind::Placeholder(Placeholder::DrawingCanvas) => ("drawing-canvas", String::new()),
             ShapeKind::Placeholder(Placeholder::Picture(format)) => ("picture-undrawable", format!("{format:?}")),
         };
         let f = shape.frame;
