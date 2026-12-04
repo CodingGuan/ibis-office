@@ -1,27 +1,27 @@
 [submodule "forks/gpui-component"]
 	path = forks/gpui-component
-	url = https://github.com/ibisjp/gpui-component.git
+	url = https://github.com/CodingGuan/gpui-component.git
 [submodule "forks/gpui-base"]
 	path = forks/gpui-base
-	url = https://github.com/ibisjp/gpui-base.git
+	url = https://github.com/CodingGuan/gpui-base.git
 [submodule "forks/gpui-pre"]
 	path = forks/gpui-pre
 	url = https://github.com/CodingGuan/gpui-pre.git
 [submodule "forks/gpui-pre-apple"]
 	path = forks/gpui-pre-apple
-	url = https://github.com/ibisjp/gpui-pre-apple.git
+	url = https://github.com/CodingGuan/gpui-pre-apple.git
 [submodule "forks/gpui-pre-macos"]
 	path = forks/gpui-pre-macos
-	url = https://github.com/ibisjp/gpui-pre-macos.git
+	url = https://github.com/CodingGuan/gpui-pre-macos.git
 [submodule "forks/gpui-pre-web"]
 	path = forks/gpui-pre-web
 	url = https://github.com/CodingGuan/gpui-pre-web.git
 [submodule "forks/gpui-pre-windows"]
 	path = forks/gpui-pre-windows
-	url = https://github.com/ibisjp/gpui-pre-windows.git
+	url = https://github.com/CodingGuan/gpui-pre-windows.git
 [submodule "forks/gpui-pre-linux"]
 	path = forks/gpui-pre-linux
-	url = https://github.com/ibisjp/gpui-pre-linux.git
+	url = https://github.com/CodingGuan/gpui-pre-linux.git
 [submodule "forks/gpui-pre-wgpu"]
 	path = forks/gpui-pre-wgpu
-	url = https://github.com/ibisjp/gpui-pre-wgpu.git
+	url = https://github.com/CodingGuan/gpui-pre-wgpu.git
