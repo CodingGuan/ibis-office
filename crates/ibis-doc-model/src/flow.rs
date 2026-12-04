@@ -4348,7 +4348,24 @@ impl FlowParagraph {
         self.list = None;
         let mut list_run = None;
         if let Some(lvl) = styles.numbering.level(num_id, level) {
-            para.overlay(&lvl.para);
+            let mut level_para = lvl.para.clone();
+            // A centered paragraph style that supplies its own numbering can
+            // explicitly reset the list's margins and hanging indent.
+            if self.direct.num_id.is_none() && self.style.is_some() && para.align == Some(FlowAlign::Center) {
+                if para.left.is_some() || para.left_chars.is_some() {
+                    level_para.left = None;
+                    level_para.left_chars = None;
+                }
+                if para.right.is_some() || para.right_chars.is_some() {
+                    level_para.right = None;
+                    level_para.right_chars = None;
+                }
+                if para.first_line.is_some() || para.first_line_chars.is_some() {
+                    level_para.first_line = None;
+                    level_para.first_line_chars = None;
+                }
+            }
+            para.overlay(&level_para);
             self.list = Some(ListRef { num_id, level });
             list_run = Some(lvl.run.clone());
         }
@@ -4904,6 +4921,11 @@ fn labels_and_chapter_numbers(doc: &FlowDocument) -> (std::collections::HashMap<
         for b in blocks {
             match b {
                 Block::Paragraph(p) => {
+                    // An empty section boundary can carry the next heading's
+                    // style without consuming a number in that heading's list.
+                    if p.is_empty() && (p.section.is_some() || p.section_break != SectionBreak::None) {
+                        continue;
+                    }
                     let Some(list) = p.list else { continue };
                     let Some(num) = numbering.nums.get(&list.num_id) else { continue };
                     let Some(abs) = numbering.abstracts.get(&num.abstract_id) else { continue };

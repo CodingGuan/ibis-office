@@ -7484,6 +7484,52 @@ pub fn parse_listnum(instruction: &str) -> (String, u32, Option<u32>) {
 
 /// What a `REF` to the bookmark of paragraph `p` shows: its text up to and
 /// including its caption's number (Word's 番号とラベルのみ), or all of it.
+/// REF number switches use the target paragraph's numbering, including
+/// literal label characters such as the brackets around bibliography numbers.
+fn ref_number(
+    doc: &FlowDocument,
+    target: &FlowParagraph,
+    full_context: bool,
+    list_labels: &std::cell::OnceCell<std::collections::HashMap<u32, String>>,
+    chapter_numbers: &std::cell::OnceCell<std::collections::HashMap<u32, String>>,
+) -> Option<String> {
+    let Some(list) = target.list else { return Some("0".into()) };
+    let level = doc.styles.numbering.level(list.num_id, list.level)?;
+    if matches!(level.format.as_str(), "bullet" | "none") {
+        return Some("0".into());
+    }
+    let label = list_labels.get_or_init(|| crate::flow::list_labels(doc)).get(&target.id)?;
+    let label = label.trim_end_matches('.');
+    if !full_context || list.level == 0 {
+        return Some(label.to_string());
+    }
+
+    let first_level_in_label = level.text.as_bytes().windows(2)
+        .filter_map(|pair| match pair {
+            [b'%', digit @ b'1'..=b'9'] => Some(u32::from(digit - b'1')),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(list.level);
+    let missing_levels = first_level_in_label.min(list.level) as usize;
+    if missing_levels == 0 {
+        return Some(label.to_string());
+    }
+    let full_number = chapter_numbers.get_or_init(|| crate::flow::chapter_numbers(doc)).get(&target.id)?;
+    let prefix = full_number.split('.').take(missing_levels).collect::<Vec<_>>().join(".");
+    Some(format!("{prefix}.{label}"))
+}
+
+fn ref_number_context(words: &[&str]) -> Option<bool> {
+    if words.iter().skip(2).any(|word| word.eq_ignore_ascii_case(r"\w")) {
+        Some(true)
+    } else if words.iter().skip(2).any(|word| word.eq_ignore_ascii_case(r"\n")) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn reference_text(p: &FlowParagraph, numbers: &std::collections::HashMap<(u32, usize), String>) -> String {
     let mut out = String::new();
     for (i, run) in p.runs.iter().enumerate() {
@@ -7681,6 +7727,8 @@ fn refresh_fields(
         }
     }
     let bookmarked: HashMap<&str, &FlowParagraph> = ps.iter().flat_map(|p| p.bookmarks.iter().map(move |b| (b.as_str(), *p))).collect();
+    let ref_list_labels = std::cell::OnceCell::new();
+    let ref_chapter_numbers = std::cell::OnceCell::new();
     let mut commands = Vec::new();
     for p in &ps {
         // Only the fields change: a paragraph with none is left alone (and not copied).
@@ -7734,9 +7782,18 @@ fn refresh_fields(
                 "AUTONUM" | "AUTONUMLGL" | "AUTONUMOUT" => autonum_numbers.get(&(p.id, idx)).cloned(),
                 "REF" => {
                     let target_name = words.get(1).copied().unwrap_or("");
+                    let number_context = ref_number_context(&words);
+                    if preserve_cached_numbers && number_context.is_some() && !shown.trim().is_empty() {
+                        continue;
+                    }
                     if let Some(target) = bookmarked.get(target_name) {
                         let val = if words.contains(&"\\p") {
                             relative_paragraph_position(doc, p.id, target.id).to_string()
+                        } else if let Some(full_context) = number_context {
+                            let Some(number) = ref_number(doc, target, full_context, &ref_list_labels, &ref_chapter_numbers) else {
+                                continue;
+                            };
+                            number
                         } else if words.contains(&"\\r") {
                             let labels = crate::flow::list_labels(doc);
                             labels.get(&target.id).cloned().unwrap_or_else(|| "1".to_string())
@@ -9384,6 +9441,9 @@ pub fn evaluate_field_instruction(instruction: &str, doc: &FlowDocument, _pos: F
                     if p.bookmarks.iter().any(|b| b.eq_ignore_ascii_case(bm)) {
                         if words.contains(&"\\p") {
                             return relative_paragraph_position(doc, _pos.para, p.id).to_string();
+                        } else if let Some(full_context) = ref_number_context(&words) {
+                            let number = ref_number(doc, p, full_context, &Default::default(), &Default::default()).unwrap_or_default();
+                            return crate::field_format::apply_instruction_text_switches(number, instruction);
                         } else if words.contains(&"\\r") {
                             let labels = crate::flow::list_labels(doc);
                             let val = labels.get(&p.id).cloned().unwrap_or_else(|| "1".to_string());

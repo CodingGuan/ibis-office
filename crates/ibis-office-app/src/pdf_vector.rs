@@ -274,6 +274,51 @@ impl PdfWriter {
         }
     }
 
+    /// Preserve browser-painted text when no embeddable font covers it.
+    /// A successful empty raster represents whitespace.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_glyph(
+        text_system: &TextSystem,
+        font_id: FontId,
+        glyph_id: gpui_kit::GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> Option<Option<(Image, (f32, f32), Size)>> {
+        let drawn = text_system.drawn_glyph(font_id, glyph_id)?;
+        if drawn.color {
+            return None;
+        }
+        const SCALE: f32 = 3.0;
+        let params = gpui_kit::RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant: gpui_kit::point(0, 0),
+            scale_factor: SCALE,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let (bounds, mask) = text_system.rasterize_export_glyph(&params).ok()?;
+        if mask.is_empty() {
+            return Some(None);
+        }
+        let width = u32::try_from(bounds.size.width.0).ok()?;
+        let height = u32::try_from(bounds.size.height.0).ok()?;
+        if mask.len() != width as usize * height as usize {
+            return None;
+        }
+        let Rgba { r, g, b, a } = Rgba::from(color);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (r, g, b) = print_color().map_for(PaintKind::Text, (byte(r), byte(g), byte(b)));
+        let rgba = mask.into_iter()
+            .flat_map(|alpha| [r, g, b, (f32::from(alpha) * a.clamp(0.0, 1.0)).round() as u8])
+            .collect();
+        let size = Size::from_wh(width as f32 / SCALE, height as f32 / SCALE)?;
+        let offset = (bounds.origin.x.0 as f32 / SCALE, bounds.origin.y.0 as f32 / SCALE);
+        Some(Some((Image::from_rgba8(rgba, width, height), offset, size)))
+    }
+
     fn write_page(&mut self, pending: &PendingPage, index_of: &HashMap<usize, usize>) {
         let page_pt = pending.page_pt;
         let Some(settings) = PageSettings::from_wh(page_pt.0, page_pt.1) else { return };
@@ -398,6 +443,27 @@ impl PdfWriter {
                 }
                 PaintRecord::Glyph { origin, font_id, glyph_id, font_size, color: glyph_color, transformation, clip, emoji } => {
                     let Some(Some(pdf_font)) = self.fonts.get(font_id) else {
+                        #[cfg(target_arch = "wasm32")]
+                        if !emoji && let Some(bitmap) = Self::browser_glyph(&self.text_system, *font_id, *glyph_id, *font_size, *glyph_color) {
+                            if let Some((image, offset, size)) = bitmap {
+                                with_clip(&mut surface, clip, false, |s| {
+                                    if let Some(m) = transformation {
+                                        let [[a, b], [c, d]] = m.rotation_scale;
+                                        s.push_transform(&Transform::from_row(a, c, b, d, m.translation[0] / scale_factor, m.translation[1] / scale_factor));
+                                    }
+                                    s.push_transform(&Transform::from_translate(
+                                        f32::from(origin.x) + offset.0,
+                                        f32::from(origin.y) + offset.1,
+                                    ));
+                                    s.draw_image(image, size);
+                                    s.pop();
+                                    if transformation.is_some() {
+                                        s.pop();
+                                    }
+                                });
+                            }
+                            continue;
+                        }
                         self.missing_glyphs += 1;
                         continue;
                     };

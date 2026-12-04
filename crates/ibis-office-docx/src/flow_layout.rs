@@ -875,7 +875,7 @@ fn label_font_name(style: &FlowRunStyle, c: char) -> Option<&str> {
         }
         return style.font_for_with_hint(c, false);
     }
-    style.font.as_deref().or_else(|| style.font_for(c))
+    style.font_for_with_hint(c, false)
 }
 #[derive(Clone, Copy)]
 struct UnderlineBox {
