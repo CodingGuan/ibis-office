@@ -34,9 +34,25 @@ ibisOffice --export <format> [EXPORT_OPTIONS] <FILE>
 # Headless UI snapshot (capture editor UI states to PNG)
 ibisOffice --export ui [--out-dir <dir>] [--steps <steps>] [<FILE>]
 
+# MCP server for AI agents (no window; see MCP Server)
+ibisOffice --mcp [OPTIONS]
+ibisOffice --mcp --help
+
 # Performance and startup benchmark
 ibisOffice [--timing] [--quit-after-first-frame] [<FILE>]
+# Usage and version (no window is opened; exit code 0)
+ibisOffice -h
+ibisOffice --help
+ibisOffice -V
+ibisOffice --version
+
+# A file name that begins with - comes after --
+ibisOffice -- -report.docx
 ```
+
+An argument that begins with `-` and is not an option is an error (exit code 2), not a file name.
+
+`ibisOffice --mcp` starts the MCP server that lets an AI agent read and edit documents; `ibisOffice --mcp --help` lists its options. See [MCP Server](mcp.md).
 
 ### Supported File Formats
 - **Word Documents**: `.docx`
@@ -72,9 +88,12 @@ Runs completely in the background without opening any GUI window. Documents are 
 
 | Option | Argument | Description |
 |---|---|---|
-| `--export` | `<format>` | Export format (required).<br>• `pdf`: High-quality vector PDF with embedded fonts and graphics.<br>• `png`: Raster image sequence for each page or slide.<br>• `pdf-image`: PDF containing full-page rasterized images.<br>• `html`: The document as one HTML page (charts and SmartArt as pictures) written as `<name>.html` in `--out-dir`; for a spreadsheet, `--range` picks the sheet (its first number).<br>• `md` (or `markdown`): Markdown, written as `<name>.md`. Takes DOCX, XLSX, PPTX, PDF, XPS, OFD, Markdown, Law XML and Lawtext files (see [Export fixed-layout documents to Markdown](#export-fixed-layout-documents-to-markdown)).<br>• `txt` (or `text`): Plain text of a PDF, XPS or OFD document, written as `<name>.txt` (see the same section).<br>• `lawxml`: Law XML, written as `<name>.xml`. Takes the same inputs as `md`.<br>• `lawtext`: Lawtext, written as `<name>.lawtext`. Takes the same inputs as `md`.<br>• `ui`: Snapshot of the editor UI window. |
+| `--export` | `<format>` | Export format (required).<br>• `pdf`: High-quality vector PDF with embedded fonts and graphics.<br>• `png`: Raster image sequence for each page or slide.<br>• `pdf-image`: PDF containing full-page rasterized images.<br>• `html`: The document as one HTML page (charts and SmartArt as pictures) written as `<name>.html` in `--out-dir`; for a spreadsheet, `--range` picks the sheet (its first number).<br>• `md` (or `markdown`): Markdown, written as `<name>.md`. Takes DOCX, XLSX, PPTX, PDF, XPS, OFD, Markdown, Law XML and Lawtext files (see [Export fixed-layout documents to Markdown](#export-fixed-layout-documents-to-markdown)).<br>• `txt` (or `text`): Plain text of a PDF, XPS or OFD document, written as `<name>.txt` (see the same section).<br>• `lawxml`: Law XML, written as `<name>.xml`. Takes the same inputs as `md`.<br>• `lawtext`: Lawtext, written as `<name>.lawtext`. Takes the same inputs as `md`.<br>• `sbom-review`: Markdown or workbook comparing two releases' CycloneDX SBOMs and OSV-Scanner results.<br>• `sbom-table`: A CycloneDX SBOM, CBOM or an OSV-Scanner JSON as a workbook.<br>• `row-heights`: The height of each row of each sheet of a `.xlsx` or `.xls` file, in points, as ibisOffice lays it out when it opens the file (see [Row heights of a workbook](#row-heights-of-a-workbook-row-heights)).<br>• `ui`: Snapshot of the editor UI window. |
 | `--out-dir` | `<dir>` | Target output directory (default: current directory `.`). Created automatically if it does not exist. |
-| `--width` | `<px>` | Width of PNG export in pixels (default: `1920`). Aspect ratio is preserved. |
+| `--out-file` | `<file>` | The file `sbom-review`, `sbom-table` and `row-heights` write. `sbom-review`: a `.xlsx` name makes a workbook, any other a Markdown report; stdout if omitted. `sbom-table`: required, and must be a `.xlsx` name. `row-heights`: stdout if omitted. `sbom-review` and `sbom-table` never overwrite an existing file. |
+| `--old-sbom`, `--new-sbom`, `--old-scan`, `--new-scan` | `<file>` | The four JSON inputs of `--export sbom-review` (see [Compare SBOMs and vulnerability scans](#compare-sboms-and-vulnerability-scans-sbom-review)). |
+| `--width` | `<px>` | Width of each picture of `png` and `pdf-image` in pixels. Aspect ratio is preserved. Without it, the width comes from the resolution (`--dpi`). |
+| `--dpi` | `<N>` | Resolution of the pictures of `png` and `pdf-image`, in dots per inch: each picture is the page's size in inches times `N`. Without it, the value in **Settings → Save → Resolution of exported pictures** is used (default: `400`). `--width` takes precedence. A picture of more than 100,000,000 pixels is scaled down, keeping its shape. |
 | `--range` | `<range>` | Slide or page range to export (e.g., `1`, `1,3-5`, `2-`). The old name `--slides` still works but prints a warning. Exports all pages/slides if omitted. |
 | `--include-layout` | (none) | Include layout information when exporting slides. The old name `--layout` still works but prints a warning. |
 
@@ -85,7 +104,48 @@ ibisOffice --export pdf presentation.pptx
 
 # Export pages 1 to 3 as 2560px wide PNG images into dist/
 ibisOffice --export png --out-dir dist/ --width 2560 --range 1-3 document.docx
+
+# Export the slides as PNG at 150 dpi
+ibisOffice --export png --dpi 150 presentation.pptx
 ```
+
+### Row heights of a workbook (`row-heights`)
+
+```bash
+ibisOffice --export row-heights book.xlsx heights.tsv
+```
+
+Writes the height of each row of each sheet, in points, as ibisOffice lays it out when it opens the file (before any scaling for printing). The output is tab-separated with the header `sheet`, `name`, `row`, `height_pt`, `kind`, one line per row: the sheet number (from 1), the sheet name, the row number (from 1), the height (`0` for a hidden row), and `custom` (the file sets the height) or `auto`. Each sheet ends with a line whose `kind` is `default`: the row number after the last row the sheet keeps, and the height of every row from there on. The output file is the second file name or `--out-file`; without either, the standard output.
+
+### Compare SBOMs and vulnerability scans (`sbom-review`)
+
+```bash
+ibisOffice --export sbom-review \
+  --old-sbom old.cdx.json --new-sbom new.cdx.json \
+  --old-scan old.osv.json --new-scan new.osv.json \
+  --out-file remediation.md
+```
+
+Supply CycloneDX JSON and OSV-Scanner `--format json` output for each release. The Markdown includes old and new package versions from each scan and SBOM, advisory links, and the SHA-256 of each input. Omit `--out-file` to write to stdout. Each input may be up to 32 MiB.
+
+Findings are compared by package identity and exact OSV ID. SBOM matching uses Package URLs for crates.io, npm, PyPI and Go. When a detection disappears and the new SBOM lists a single package version matching a `fixed` event in the old scan's advisory, the report shows both observations. Use scans collected under comparable conditions and verify scan coverage and deployment separately.
+
+Use `remediation.xlsx` as the output name to create a workbook with separate findings, old and new component inventories, input hashes, and scope notes. The inventory sheets show the components supplied in each SBOM.
+
+Convert a single SBOM or scan without comparing releases as follows.
+
+```bash
+ibisOffice --export sbom-table bom.cdx.json --out-file components.xlsx
+ibisOffice --export sbom-table scan.osv.json --out-file findings.xlsx
+```
+
+In the desktop app, use **File → Open** to open supported JSON as an editable unsaved workbook. Fill in the owner, due date, decision, rationale, and evidence URL in `Findings` and save it as XLSX.
+
+Use **File → Refresh vulnerability review…** to select a new OSV-Scanner JSON file. The app opens a new workbook with the current review notes and flags newly detected, changed-version, and re-detected findings. Rows missing from the latest scan retain their last reported versions. Refer to the original workbook for comparison SBOMs and additional sheets.
+
+**File → Show findings requiring action…** opens a dated workbook with missing owners, overdue responses, expired exceptions, and scan changes that require review. Enter the due date as a spreadsheet date or as `YYYY-MM-DD`. For decisions marked `Deferred` or `Risk accepted`, the due date is the exception review deadline. The deadline day is inclusive. Record decisions in the original workbook.
+
+If a CycloneDX JSON file declares cryptographic assets, the workbook shows their inventory and relationships on separate sheets. The related cryptographic material value is excluded. [Synthetic CBOM example](../../test/fixtures/cbom/README.md)
 
 ---
 

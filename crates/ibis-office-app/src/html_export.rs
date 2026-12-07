@@ -65,7 +65,7 @@ fn rasterize(presentation: &Presentation, shape: &Shape, members: &[Shape], widt
         color: crate::export_print::PrintColor::Color,
         handout: None,
         frame: false,
-        handout_landscape: false, paper: None, fit_paper: true,
+        handout_landscape: false, dpi: 0, paper: None, fit_paper: true,
         notes_pages: false,
         outline_pages: false,
         notes_source: None,
@@ -99,7 +99,9 @@ fn width_for(shape: &Shape) -> u32 {
 /// Write `<out_dir>/<name>.html` for the document in `presentation`; `sheet` is the 1-based sheet of a workbook (the first when `None`).
 /// An explicit `width` sets the pixel width of each rasterized object. The default follows its physical size.
 pub(crate) fn export_html(presentation: &Presentation, out_dir: &Path, name: &str, english: bool, sheet: Option<usize>, width: Option<u32>) -> Result<std::path::PathBuf, String> {
-    let scratch = std::env::temp_dir().join(format!("ibisoffice-html-{}", std::process::id()));
+    // One folder for each export: two exports at once in a process (the checks run in threads) would else clear each other's pictures.
+    static EXPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let scratch = ibis_doc_model::app_temp::app_temp_dir().join(format!("ibisoffice-html-{}-{}", std::process::id(), EXPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let renderer = RefCell::new(None);
     let raster = |shape: &Shape, members: &[Shape]| {
         // Reuse the loaded fonts for all objects and both transparency captures.
