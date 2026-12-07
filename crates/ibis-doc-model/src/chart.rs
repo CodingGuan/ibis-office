@@ -227,6 +227,8 @@ pub struct DataLabels {
     pub show_percent: bool,
     pub show_category: bool,
     pub show_series_name: bool,
+    /// Stroke connecting an outside label to its data point.
+    pub leader_line: Option<Stroke>,
     /// The text between the parts of a label (`c:separator`); `None` is ", ".
     pub separator: Option<String>,
     pub position: Option<LabelPosition>,
@@ -502,6 +504,8 @@ pub struct Series {
     /// 3D shape properties on individual pie slices.
     pub point_shapes_3d: Vec<(usize, ChartShape3D)>,
     pub marker: Option<Marker>,
+    /// Interpolate the segments of a two-dimensional line series (`c:smooth`).
+    pub smooth: bool,
     pub labels: Option<DataLabels>,
     /// Trendline on this series (`c:trendline`).
     pub trendline: Option<Trendline>,
@@ -1051,10 +1055,20 @@ fn split_sections(code: &str) -> Vec<&str> {
 }
 
 fn format_general(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
     if value.fract() == 0.0 && value.abs() < 1e15 {
         return format!("{}", value as i64);
     }
-    let s = format!("{:.10}", value);
+    // Spreadsheet General has at most 15 significant digits. Keeping ten
+    // fractional digits for a seven-digit value exposes binary cache noise.
+    let integer_digits = value.abs().log10().floor() as i32 + 1;
+    let decimals = (15 - integer_digits).clamp(0, 10) as usize;
+    if decimals == 0 {
+        return format!("{value:.0}");
+    }
+    let s = format!("{value:.decimals$}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -1400,6 +1414,9 @@ mod tests {
         assert_eq!(format_number(-12.5, "#,##0.0;△#,##0.0"), "△12.5");
         assert_eq!(format_number(3.0, r#"#,##0"億円""#), "3億円");
         assert_eq!(format_number(0.097, "General"), "0.097");
+        assert_eq!(format_number(1_234_567.8899999999, "General"), "1234567.89");
+        assert_eq!(format_number(12_345_678.900000004, "General"), "12345678.9");
+        assert_eq!(format_number(12_345_678.9, "0.00"), "12345678.90");
         assert_eq!(format_number(1234567.0, "#,##0,"), "1,235");
         assert_eq!(format_number(5.0, "0.0#"), "5.0");
         assert_eq!(format_number(-3.0, "0"), "-3");

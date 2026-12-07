@@ -36,6 +36,12 @@ fn axis_val<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
         .and_then(unqualified_val)
 }
 
+/// Some producers serialize the 32-bit identifier as a signed decimal.
+pub(crate) fn parse_axis_id(value: &str) -> Option<u32> {
+    let value = value.trim();
+    value.parse::<u32>().ok().or_else(|| value.parse::<i32>().ok().map(|id| id as u32))
+}
+
 fn val_bool(node: Node, name: &str) -> Option<bool> {
     child(node, name).map(|n| attr_bool(n, "val").unwrap_or(true))
 }
@@ -158,6 +164,21 @@ mod view3d_tests {
             assert_eq!(word.groups[0].kind, ChartType::Scatter { smooth: expected_word });
             assert_eq!(other.groups[0].kind, ChartType::Scatter { smooth: expected_other });
         }
+    }
+
+    #[test]
+    fn line_smoothing_inherits_only_chart_namespace_settings() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:ext="urn:extension">
+            <c:chart><c:plotArea>
+            <c:lineChart><c:ser/><c:ser><c:smooth val="0"/></c:ser><c:smooth/></c:lineChart>
+            <c:lineChart><c:ser><c:smooth val="1"/></c:ser><c:ser><ext:smooth/></c:ser></c:lineChart>
+            </c:plotArea></c:chart></c:chartSpace>"#);
+        let xml = roxmltree::Document::parse(&xml).unwrap();
+        let chart = read_word(xml.root_element(), &colors).unwrap();
+        let smooth: Vec<_> = chart.groups.iter().flat_map(|group| &group.series).map(|series| series.smooth).collect();
+        assert_eq!(smooth, [true, false, true, false]);
     }
 
     #[test]
@@ -512,6 +533,31 @@ mod view3d_tests {
     }
 }
 
+#[cfg(test)]
+mod trendline_tests {
+    use super::*;
+
+    #[test]
+    fn word_prefers_labels_on_an_equivalent_fit() {
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let xml = format!(r#"<c:chartSpace xmlns:c="{CHART_NS}"><c:chart><c:plotArea>
+            <c:lineChart><c:ser>
+                <c:trendline><c:trendlineType val="linear"/></c:trendline>
+                <c:trendline><c:trendlineType val="linear"/><c:intercept val="0"/><c:dispEq/></c:trendline>
+                <c:trendline><c:trendlineType val="linear"/><c:dispEq/><c:dispRSqr val="1"/></c:trendline>
+            </c:ser></c:lineChart>
+        </c:plotArea></c:chart></c:chartSpace>"#);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let word = read_word(doc.root_element(), &colors).unwrap();
+        let chart = read(doc.root_element(), &colors).unwrap();
+        let word_fit = word.groups[0].series[0].trendline.as_ref().unwrap();
+        assert!(word_fit.disp_eq && word_fit.disp_r_sqr);
+        let other_fit = chart.groups[0].series[0].trendline.as_ref().unwrap();
+        assert!(!other_fit.disp_eq && !other_fit.disp_r_sqr);
+    }
+}
+
 /// `read`; `legacy_border`: a chart of the old defaults has their thin grey
 /// border (Excel draws it; PowerPoint draws none, as measured on PCHT).
 pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Option<Chart> {
@@ -696,6 +742,11 @@ fn read_with_layout(
                 let labels = child(ser, "dLbls").or(group_labels)
                     .and_then(|d| read_labels_with_range(d, &base, colors, &dlbl_range_cache(ser)));
                 let mut series = read_series(ser, index, line_like, vary, labels, colors, mono_accent, &mut last_categories, word_layout, word_pie, word_bar, &mut picture_fill);
+                if node.has_tag_name((CHART_NS, "lineChart")) {
+                    let smooth = |owner| elements(owner).find(|n| n.has_tag_name((CHART_NS, "smooth")))
+                        .map(|n| attr_bool(n, "val").unwrap_or(true));
+                    series.smooth = smooth(ser).or_else(|| smooth(node)).unwrap_or(false);
+                }
                 if word_layout && vary && matches!(kind, ChartType::OfPie { .. }) {
                     // The primary plot's aggregate is styled as the point after the cached values.
                     let index = series.values.len();
@@ -751,7 +802,7 @@ fn read_with_layout(
                 series
             })
             .collect();
-        let axes = children(node, "axId").filter(|a| a.tag_name().namespace() == Some(CHART_NS)).filter_map(|a| unqualified_val(a).and_then(|v| v.parse::<u32>().ok())).collect();
+        let axes = children(node, "axId").filter(|a| a.tag_name().namespace() == Some(CHART_NS)).filter_map(|a| unqualified_val(a).and_then(parse_axis_id)).collect();
         let of_pie = if node.has_tag_name("ofPieChart") {
             Some(OfPieSettings {
                 split: match val(node, "splitType") {
@@ -801,9 +852,13 @@ fn read_with_layout(
         return None;
     }
 
+    // A declared Word axis title without a text element displays a placeholder.
+    let axis_title_placeholder = word_layout.then(|| {
+        if val(space, "lang").and_then(theme_script) == Some("Hans") { "坐标轴标题" } else { "Axis Title" }
+    });
     let mut axes: Vec<Axis> = elements(plot)
         .filter(|n| n.tag_name().namespace() == Some(CHART_NS) && matches!(n.tag_name().name(), "catAx" | "valAx" | "dateAx" | "serAx"))
-        .map(|n| read_axis(n, &base, colors, legacy, legacy_border && excel_wrote, powerpoint_styled))
+        .map(|n| read_axis(n, &base, colors, legacy, legacy_border && excel_wrote, powerpoint_styled, axis_title_placeholder))
         .collect();
     // A category axis of several levels (`c:multiLvlStrRef`): the outer levels, over the labels of the innermost.
     if let Some(axis) = axes.iter_mut().find(|a| a.kind == AxisKind::Category && !a.deleted) {
@@ -820,10 +875,10 @@ fn read_with_layout(
             continue;
         }
         // Groups on a deleted secondary category axis follow the shown one.
-        let id = axis_val(axis, "axId").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0) as u32;
+        let id = axis_val(axis, "axId").and_then(parse_axis_id).unwrap_or_default();
         let hidden: Vec<u32> = elements(plot)
             .filter(|n| n.has_tag_name((CHART_NS, "catAx")) && val_bool(*n, "delete").unwrap_or(false))
-            .filter_map(|n| axis_val(n, "axId").and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v as u32))
+            .filter_map(|n| axis_val(n, "axId").and_then(parse_axis_id))
             .collect();
         for group in groups.iter_mut().filter(|g| !matches!(g.kind, ChartType::Radar { .. } | ChartType::OfPie { .. }) && (g.axes.contains(&id) || g.axes.iter().any(|a| hidden.contains(a)))) {
             for series in &mut group.series {
@@ -850,11 +905,11 @@ fn read_with_layout(
     // are not shown.
     let deleted_dates: Vec<u32> = elements(plot)
         .filter(|n| n.has_tag_name((CHART_NS, "dateAx")) && val_bool(*n, "delete").unwrap_or(false))
-        .filter_map(|n| axis_val(n, "axId").and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v as u32))
+        .filter_map(|n| axis_val(n, "axId").and_then(parse_axis_id))
         .collect();
     let shown_date = elements(plot).any(|n| n.has_tag_name((CHART_NS, "dateAx")) && !val_bool(n, "delete").unwrap_or(false));
     for axis in elements(plot).filter(|n| n.has_tag_name((CHART_NS, "dateAx"))) {
-        let id = axis_val(axis, "axId").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0) as u32;
+        let id = axis_val(axis, "axId").and_then(parse_axis_id).unwrap_or_default();
         // Groups on a deleted secondary date axis follow the shown one.
         if shown_date && deleted_dates.contains(&id) {
             continue;
@@ -863,7 +918,7 @@ fn read_with_layout(
         let scaling = child(axis, "scaling");
         let (min, max) = (scaling.and_then(|s| val_f64(s, "min")), scaling.and_then(|s| val_f64(s, "max")));
         let dates: Option<Vec<Option<f64>>> = elements(plot)
-            .filter(|n| children(*n, "axId").filter(|a| a.tag_name().namespace() == Some(CHART_NS)).any(|a| unqualified_val(a).and_then(|v| v.parse::<f64>().ok()) == Some(id as f64)))
+            .filter(|n| children(*n, "axId").filter(|a| a.tag_name().namespace() == Some(CHART_NS)).any(|a| unqualified_val(a).and_then(parse_axis_id) == Some(id)))
             .flat_map(|n| children(n, "ser"))
             .find_map(|ser| child(ser, "cat"))
             .map(|cat| cache_points(cat).0.into_iter().map(|p| p.and_then(|v| v.trim().parse::<f64>().ok())).collect());
@@ -978,6 +1033,14 @@ fn read_with_layout(
 
     // The title: its own text, or the only series' name.
     let title = child(chart, "title").filter(|_| !val_bool(chart, "autoTitleDeleted").unwrap_or(false)).and_then(|t| {
+        let mut title_colors;
+        let colors = if word_layout && !colors.word_3d_chart_fonts {
+            title_colors = colors.clone();
+            title_colors.word_3d_chart_fonts = true;
+            &title_colors
+        } else {
+            colors
+        };
         let title_default = if legacy { ChartText { size: 1800, bold: legacy_border || excel_wrote, ..base.clone() } } else { ChartText { size: 1400, ..base.clone() } };
         let mut style = text_style(child(t, "txPr"), &title_default, colors);
         let rich = path(t, &["tx", "rich"]);
@@ -1008,9 +1071,6 @@ fn read_with_layout(
                     if series.len() == 1 && !series[0].name.is_empty() {
                         series[0].name.clone()
                     } else if word_layout && val(space, "lang").and_then(theme_script) == Some("Hans") {
-                        let mut title_colors = colors.clone();
-                        title_colors.word_3d_chart_fonts = true;
-                        style = text_style(child(t, "txPr"), &title_default, &title_colors);
                         "图表标题".to_string()
                     } else {
                         "Chart Title".to_string()
@@ -1538,7 +1598,20 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, labels: Opt
         };
         Marker { source: Some(source), symbol, size: axis_val(m, "size").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(5.0).clamp(2.0, 72.0) as u32, fill, edge }
     });
-    let trendline = child(ser, "trendline").map(|t| {
+    let trendline = child(ser, "trendline").map(|first| {
+        // The chart model keeps one fit per series. Word documents may repeat
+        // the same fit with its equation and R² enabled only on a later entry.
+        let shows_fit = |node| val_bool(node, "dispEq") == Some(true) || val_bool(node, "dispRSqr") == Some(true);
+        let same_fit = |candidate: Node| {
+            candidate.has_tag_name((CHART_NS, "trendline"))
+                && ["trendlineType", "order", "period", "forward", "backward", "intercept"]
+                    .iter().all(|name| axis_val(candidate, name) == axis_val(first, name))
+        };
+        let t = if word_layout && !shows_fit(first) {
+            elements(ser).find(|&candidate| same_fit(candidate) && shows_fit(candidate)).unwrap_or(first)
+        } else {
+            first
+        };
         let kind = axis_val(t, "trendlineType")
             .and_then(TrendlineType::from_ooxml_str)
             .unwrap_or(TrendlineType::Linear);
@@ -1550,21 +1623,28 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, labels: Opt
             .and_then(|v| v.parse().ok())
             .unwrap_or(2)
             .max(2);
-        let disp_eq = child(t, "dispEq")
-            .and_then(|n| n.attribute("val"))
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false);
-        let disp_r_sqr = child(t, "dispRSqr")
-            .and_then(|n| n.attribute("val"))
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false);
-        let stroke = shape_props(child(t, "spPr"), colors).1.flatten();
+        let display_flag = |name| {
+            if word_layout {
+                val_bool(t, name).unwrap_or(false)
+            } else {
+                child(t, name).and_then(|n| n.attribute("val")).is_some_and(|v| v == "1" || v == "true")
+            }
+        };
+        // Later copies of the same line paint over earlier ones. Keep their
+        // stroke and the display flags from the record that defines the label.
+        let stroke_node = if t != first {
+            elements(ser).filter(|&candidate| same_fit(candidate) && path(candidate, &["spPr", "ln"]).is_some())
+                .last().unwrap_or(t)
+        } else {
+            t
+        };
+        let stroke = shape_props(child(stroke_node, "spPr"), colors).1.flatten();
         Trendline {
             kind,
             order,
             period,
-            disp_eq,
-            disp_r_sqr,
+            disp_eq: display_flag("dispEq"),
+            disp_r_sqr: display_flag("dispRSqr"),
             stroke,
         }
     });
@@ -1628,6 +1708,7 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, labels: Opt
         shape_3d: shape_3d(ser).unwrap_or_default(),
         point_shapes_3d,
         marker,
+        smooth: false,
         labels,
         trendline,
         error_bars,
@@ -1784,11 +1865,28 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
             })
         })
         .collect();
+    let chart_2012 = "http://schemas.microsoft.com/office/drawing/2012/chart";
+    let leader_extension = |name| child(node, "extLst").and_then(|list| {
+        elements(list).flat_map(elements).find(|item| item.has_tag_name((chart_2012, name)))
+    });
+    let leader_line = leader_extension("showLeaderLines")
+        .map(|flag| attr_bool(flag, "val").unwrap_or(true))
+        .or_else(|| val_bool(node, "showLeaderLines"))
+        .filter(|enabled| *enabled)
+        .and_then(|_| {
+            let outline = leader_extension("leaderLines").or_else(|| child(node, "leaderLines"))
+                .and_then(|lines| child(lines, "spPr")).and_then(|sp| child(sp, "ln"));
+            match outline {
+                Some(line) => stroke(line, colors),
+                None => Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0xa6a6a6)), 9_525)),
+            }
+        });
     Some(DataLabels {
         show_value: series_show_value,
         show_percent: series_show_percent,
         show_category: series_show_category,
         show_series_name: series_show_series_name,
+        leader_line,
         separator: child(node, "separator").and_then(|s| s.text()).map(str::to_string),
         position: val(node, "dLblPos").map(label_position),
         format,
@@ -1887,7 +1985,7 @@ fn styled_line_color(colors: &Colors) -> Color {
     roxmltree::Document::parse(xml).ok().and_then(|doc| colors.resolve(doc.root_element(), None)).unwrap_or(Color::opaque(ibis_doc_model::Rgb(0x898989)))
 }
 
-fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy_border: bool, powerpoint_styled: bool) -> Axis {
+fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy_border: bool, powerpoint_styled: bool, title_placeholder: Option<&str>) -> Axis {
     let scaling = child(node, "scaling");
     // Lines with no format: black in a chart of the old defaults.
     // Excel draws them grey (measured on the same file: gridlines and axis
@@ -1904,9 +2002,10 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
             .map(|ln| stroke(ln, colors))
             .unwrap_or_else(|| Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(if legacy && !legacy_border { 0xbcbcbc } else { 0xf2f2f2 })), 9_525)))
     });
+    let source_id = axis_val(node, "axId").and_then(parse_axis_id);
     Axis {
-        id: axis_val(node, "axId").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0) as u32,
-        source_id: axis_val(node, "axId").and_then(|v| v.parse().ok()),
+        id: source_id.unwrap_or_default(),
+        source_id,
         source_kind: match node.tag_name().name() {
             "valAx" => AxisSourceKind::Value,
             "dateAx" => AxisSourceKind::Date,
@@ -1920,7 +2019,7 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
             _ => None,
         },
         crosses_at: axis_val(node, "crossesAt").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).map(Number),
-        cross_axis_id: axis_val(node, "crossAx").and_then(|v| v.parse().ok()),
+        cross_axis_id: axis_val(node, "crossAx").and_then(parse_axis_id),
         kind: if node.has_tag_name((CHART_NS, "valAx")) { AxisKind::Value } else if node.has_tag_name((CHART_NS, "serAx")) { AxisKind::Series } else { AxisKind::Category },
         side: side(val(node, "axPos").unwrap_or("b")),
         deleted: val_bool(node, "delete").unwrap_or(false),
@@ -1973,15 +2072,24 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
                     .map(|p| p.descendants().filter(|n| n.is_element() && n.tag_name().name() == "t").filter_map(|n| n.text()).collect::<String>())
                     .collect::<Vec<_>>()
                     .join("\n"),
-                None => path(t, &["tx", "strRef", "strCache"])
-                    .map(|sc| children(sc, "pt").filter_map(|pt| child(pt, "v").and_then(|v| v.text())).collect::<Vec<_>>().join("\n"))
-                    .unwrap_or_default(),
+                None => match child(t, "tx") {
+                    Some(tx) => path(tx, &["strRef", "strCache"])
+                        .map(|sc| children(sc, "pt").filter_map(|pt| child(pt, "v").and_then(|v| v.text())).collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_default(),
+                    None => title_placeholder.unwrap_or_default().to_owned(),
+                },
             };
             let at = path(t, &["layout", "manualLayout"]).and_then(|m| Some((fraction(val_f64(m, "x")?), fraction(val_f64(m, "y")?))));
             (!text.trim().is_empty()).then_some(ChartTitle { text, style, at })
         }),
         stagger_labels: false,
-        title_rotation: child(node, "title").and_then(|t| path(t, &["tx", "rich", "bodyPr"])).and_then(|b| attr_i64(b, "rot")).map(|r| r as i32),
+        title_rotation: child(node, "title").and_then(|t| {
+            path(t, &["tx", "rich", "bodyPr"]).and_then(|b| attr_i64(b, "rot")).or_else(|| {
+                title_placeholder.filter(|_| child(t, "tx").is_none())
+                    .and_then(|_| path(t, &["txPr", "bodyPr"]))
+                    .and_then(|b| attr_i64(b, "rot"))
+            })
+        }).map(|r| r as i32),
         category_levels: Vec::new(),
     }
 }
@@ -2089,6 +2197,38 @@ mod multi_level_axis_tests {
     }
 
     const HEAD: &str = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea>"#;
+
+    #[test]
+    fn negative_axis_ids_keep_series_and_crossings_on_their_own_axes() {
+        let chart = read(&format!(
+            r#"{HEAD}<c:barChart><c:barDir val="bar"/><c:ser><c:idx val="0"/></c:ser><c:axId val="-1"/><c:axId val="-2"/></c:barChart>
+            <c:catAx><c:axId val="-1"/><c:axPos val="l"/><c:crossAx val="-2"/></c:catAx>
+            <c:valAx><c:axId val="-2"/><c:axPos val="b"/><c:majorUnit val="0.5"/><c:crossAx val="-1"/></c:valAx>
+            </c:plotArea></c:chart></c:chartSpace>"#
+        ));
+        assert_ne!(chart.axes[0].id, chart.axes[1].id);
+        assert_eq!(chart.groups[0].axes, [chart.axes[0].id, chart.axes[1].id]);
+        assert_eq!(chart.axes[0].cross_axis_id, Some(chart.axes[1].id));
+        assert_eq!(chart.axes[1].cross_axis_id, Some(chart.axes[0].id));
+    }
+
+    #[test]
+    fn word_axis_titles_use_localized_placeholders_only_when_text_is_omitted() {
+        let xml = format!(
+            r#"{HEAD}<c:barChart><c:barDir val="bar"/><c:ser><c:idx val="0"/></c:ser></c:barChart>
+            <c:catAx><c:axId val="1"/><c:axPos val="l"/><c:title><c:txPr><a:bodyPr rot="-5400000"/></c:txPr></c:title></c:catAx>
+            <c:valAx><c:axId val="2"/><c:axPos val="b"/><c:title><c:tx><c:rich><a:p/></c:rich></c:tx></c:title></c:valAx>
+            <c:valAx><c:axId val="3"/><c:axPos val="t"/></c:valAx></c:plotArea></c:chart><c:lang val="zh-CN"/></c:chartSpace>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let theme = crate::theme::Theme::default();
+        let colors = Colors::new(&theme, None, &[]);
+        let chart = super::read_with_layout(doc.root_element(), &colors, true, true, &mut |_| None).unwrap();
+        assert_eq!(chart.axes[0].title.as_ref().map(|title| title.text.as_str()), Some("坐标轴标题"));
+        assert_eq!(chart.axes[0].title_rotation, Some(-5_400_000));
+        assert!(chart.axes[1..].iter().all(|axis| axis.title.is_none()));
+        assert!(read(&xml).axes.iter().all(|axis| axis.title.is_none()));
+    }
 
     /// GitHub #22 (xlsx 109): a year over its months (`c:multiLvlStrRef`), a value axis' title set upright at its
     /// own place, and the plot area's outline.

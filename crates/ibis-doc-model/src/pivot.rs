@@ -3211,6 +3211,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
             fill,
             stroke,
             marker: old_ser.and_then(|s| s.marker.clone()),
+            smooth: old_ser.is_some_and(|s| s.smooth),
             labels: old_ser.and_then(|s| s.labels.clone()),
             trendline: old_ser.and_then(|s| s.trendline.clone()),
             error_bars: old_ser.and_then(|s| s.error_bars.clone()),

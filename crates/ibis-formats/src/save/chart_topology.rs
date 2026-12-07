@@ -376,7 +376,7 @@ fn sync_impl(
         let existing = old_axes.iter().copied().find(|&n| {
             doc.child(n, "axId")
                 .and_then(|c| doc.attr(c, "val"))
-                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(crate::chart::parse_axis_id)
                 == Some(id)
         });
         let node = match existing {

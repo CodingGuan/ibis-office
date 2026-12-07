@@ -38,6 +38,30 @@ pub(crate) struct RotatedLine {
     pub(crate) max_len: Option<f32>,
 }
 
+impl RotatedLine {
+    pub(crate) fn bounds(&self, res: &crate::shape_view::Resources) -> (f32, f32, f32, f32) {
+        let size = f32::from(self.size);
+        let width = res.text_width(&self.text, &self.font, size);
+        let (ascent, descent, _) = res.line_metrics(&self.font);
+        let fit = self.max_len.filter(|&max| max > 0.0 && max < width).map_or(1.0, |max| max / width);
+        let (cx, cy, bw, bh) = self.geometry(width * fit, (ascent + descent) * size * fit);
+        (cx - bw / 2.0, cy - bh / 2.0, bw, bh)
+    }
+
+    fn geometry(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let (sin, cos) = self.degrees.to_radians().sin_cos();
+        let (bw, bh) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
+        let (ax, ay) = self.at;
+        let (cx, cy) = match self.attach {
+            Attach::TopCenter => (ax, ay + bh / 2.0),
+            Attach::RightMiddle => (ax - bw / 2.0, ay),
+            Attach::TopEnd => (ax - cos * w / 2.0 - sin * h / 2.0, ay - sin * w / 2.0 + cos * h / 2.0),
+            Attach::Center => (ax, ay),
+        };
+        (cx, cy, bw, bh)
+    }
+}
+
 /// An element filling its parent that paints `lines`.
 pub fn rotated_lines(lines: Vec<RotatedLine>) -> impl IntoElement {
     canvas(
@@ -73,18 +97,7 @@ fn paint_line(line: &RotatedLine, origin: Point<Pixels>, window: &mut Window) {
     let (w, h) = (f32::from(shaped.width), f32::from(shaped.ascent + shaped.descent));
     let angle = line.degrees.to_radians();
     let (sin, cos) = angle.sin_cos();
-    let (bw, bh) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
-    let (ax, ay) = line.at;
-    let (cx, cy) = match line.attach {
-        Attach::TopCenter => (ax, ay + bh / 2.0),
-        Attach::RightMiddle => (ax - bw / 2.0, ay),
-        Attach::TopEnd => {
-            // Back from the end along the line, and half a line across it.
-            let (ux, uy) = (cos, sin);
-            (ax - ux * w / 2.0 - uy * h / 2.0, ay - uy * w / 2.0 + ux * h / 2.0)
-        }
-        Attach::Center => (ax, ay),
-    };
+    let (cx, cy, _, _) = line.geometry(w, h);
     let center = point(origin.x + px(cx), origin.y + px(cy));
 
     // Each glyph is moved to where the rotation about the centre takes it

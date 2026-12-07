@@ -3119,6 +3119,7 @@ fn pivot_chart_base(ca: &ibis_doc_model::Chart, cb: &ibis_doc_model::Chart) -> i
                         stroke: old_s.and_then(|o| o.stroke.clone()),
                         labels: old_s.and_then(|o| o.labels.clone()),
                         marker: old_s.and_then(|o| o.marker.clone()),
+                        smooth: old_s.is_some_and(|o| o.smooth),
                         trendline: old_s.and_then(|o| o.trendline.clone()),
                         error_bars: old_s.and_then(|o| o.error_bars.clone()),
                         ..s.clone()
@@ -4352,7 +4353,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             continue;
         }
         let axis = doc.elements(plot).find(|&x| {
-            matches!(doc.local_name(x), "valAx" | "catAx" | "dateAx" | "serAx") && doc.child(x, "axId").and_then(|i| doc.attr(i, "val")).and_then(|v| v.parse::<u32>().ok()) == n.source_id
+            matches!(doc.local_name(x), "valAx" | "catAx" | "dateAx" | "serAx") && doc.child(x, "axId").and_then(|i| doc.attr(i, "val")).and_then(crate::chart::parse_axis_id) == n.source_id
         });
         let Some(axis) = axis else { return Err(unsupported("このグラフの軸")) };
         if o.text!=n.text {super::chart_format::text(doc,axis,&n.text,&c,&a);}

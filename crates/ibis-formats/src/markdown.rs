@@ -2340,6 +2340,7 @@ fn build_chart_block_from_spec(
                     fill: Fill::None,
                     stroke: None,
                     marker: None,
+                    smooth: false,
                     explosion: 0,
                     outer_shadow: None,
                     point_outer_shadows: Vec::new(),
