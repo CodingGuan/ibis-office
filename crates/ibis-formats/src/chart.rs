@@ -858,7 +858,7 @@ fn read_with_layout(
     });
     let mut axes: Vec<Axis> = elements(plot)
         .filter(|n| n.tag_name().namespace() == Some(CHART_NS) && matches!(n.tag_name().name(), "catAx" | "valAx" | "dateAx" | "serAx"))
-        .map(|n| read_axis(n, &base, colors, legacy, legacy_border && excel_wrote, powerpoint_styled, axis_title_placeholder))
+        .map(|n| read_axis(n, &base, colors, legacy, legacy_border && excel_wrote, powerpoint_styled, word_layout, axis_title_placeholder))
         .collect();
     // A category axis of several levels (`c:multiLvlStrRef`): the outer levels, over the labels of the innermost.
     if let Some(axis) = axes.iter_mut().find(|a| a.kind == AxisKind::Category && !a.deleted) {
@@ -1102,9 +1102,9 @@ fn read_with_layout(
         (true, None) if legacy_border => Some(Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0x868686)), 9_525))),
         (_, border) => border,
     };
-    // A chart area with no format of its own is white on a sheet (and in a document), clear in a slide (PowerPoint's PDF of a 3-D chart over a
-    // shape: the shape shows through; PowerPoint 16.0.20527.20088).
-    let background = background.or((legacy && legacy_border).then_some(Fill::Solid(Color::WHITE)));
+    // Word defaults the chart area to white even when its shape properties
+    // only specify a border. An explicit a:noFill remains transparent.
+    let background = background.or((word_layout || legacy && legacy_border).then_some(Fill::Solid(Color::WHITE)));
 
     let plot_props = child(plot, "spPr");
     let word_pie_default_frame = legacy && word_3d_pie;
@@ -1551,17 +1551,31 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, labels: Opt
         .filter_map(|p| Some((val_f64(p, "idx")? as usize, shape_3d(p)?)))
         .collect();
     if vary {
+        let word_line = word_layout && ser.parent().is_some_and(|group| group.has_tag_name((CHART_NS, "lineChart")));
+        let color_for_point = |index| {
+            if word_line && (6..12).contains(&index) {
+                // Word starts the second set of automatic line colors with
+                // lighter theme accents. Excel starts with shades instead.
+                let base = default_color(index, colors, None);
+                Color { rgb: base.rgb.tinted(400_000), ..base }
+            } else {
+                varied_color(index, colors)
+            }
+        };
         // Each point takes the next theme colour unless it has its own.
         for i in 0..values.len() {
             if !point_fills.iter().any(|(idx, _)| *idx == i) {
-                point_fills.push((i, Fill::Solid(varied_color(i, colors))));
+                point_fills.push((i, Fill::Solid(color_for_point(i))));
             }
         }
         // A line's segments take them too (the line leading to the point).
         if line_like && let Some(line) = &stroke {
             for i in 1..values.len() {
+                if point_strokes.iter().any(|(index, _)| *index == i) {
+                    continue;
+                }
                 let mut s = line.clone();
-                s.color = varied_color(i, colors);
+                s.color = color_for_point(i);
                 point_strokes.push((i, Some(s)));
             }
         }
@@ -1985,8 +1999,9 @@ fn styled_line_color(colors: &Colors) -> Color {
     roxmltree::Document::parse(xml).ok().and_then(|doc| colors.resolve(doc.root_element(), None)).unwrap_or(Color::opaque(ibis_doc_model::Rgb(0x898989)))
 }
 
-fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy_border: bool, powerpoint_styled: bool, title_placeholder: Option<&str>) -> Axis {
+fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy_border: bool, powerpoint_styled: bool, word_layout: bool, title_placeholder: Option<&str>) -> Axis {
     let scaling = child(node, "scaling");
+    let major_tick = val(node, "majorTickMark");
     // Lines with no format: black in a chart of the old defaults.
     // Excel draws them grey (measured on the same file: gridlines and axis
     // line match the chart border's 0x868686).
@@ -2045,12 +2060,22 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
         label_skip: label_skip(node),
         date: node.has_tag_name((CHART_NS, "dateAx")),
         time: None,
-        ticks_outside: matches!(val(node, "majorTickMark"), Some("out" | "cross")),
+        ticks_outside: matches!(major_tick, Some("out" | "cross")),
+        ticks_inside: matches!(major_tick, Some("in" | "cross")),
+        cross_between: match val(node, "crossBetween") {
+            Some("between") => Some(true),
+            Some("midCat") => Some(false),
+            _ => None,
+        },
         line: match child(node, "spPr") {
             // (A vertical value axis of the old defaults has no line of its own; Word and Excel draw the
             // horizontal axis only: measured against Word with DCHT.)
             None if legacy && !powerpoint_styled && node.has_tag_name((CHART_NS, "valAx")) && matches!(val(node, "axPos"), Some("l" | "r")) => None,
             None if legacy => Some(Stroke::solid(if powerpoint_styled { plain_color } else { Color::opaque(if legacy_border { ibis_doc_model::Rgb(0x868686) } else { ibis_doc_model::Rgb::BLACK }) }, 9_525)),
+            sp if word_layout && matches!(major_tick, Some("in" | "out" | "cross"))
+                && sp.and_then(|props| child(props, "ln")).is_none() => {
+                Some(Stroke::solid(Color::opaque(ibis_doc_model::Rgb(0x898989)), 9_525))
+            }
             sp => shape_props(sp, colors).1.flatten(),
         },
         gridlines: gridlines.flatten(),

@@ -509,8 +509,9 @@ pub fn word_chart_png_area(chart: &Chart, frame: EmuRect) -> EmuRect {
         let leading = if chart.rounded_corners { unit * 11 / 20 } else { unit };
         return EmuRect::new(-leading, -leading, padded(frame.width), padded(frame.height));
     }
-    if matches!(chart.background, Fill::None | Fill::Solid(Color { alpha: 0, .. }))
-        && chart.border.as_ref().is_none_or(|stroke| stroke.color.alpha == 0)
+    let transparent = matches!(chart.background, Fill::None | Fill::Solid(Color { alpha: 0, .. }));
+    let rounded_solid = chart.rounded_corners && matches!(chart.background, Fill::Solid(Color { alpha: 255, .. }));
+    if (transparent || rounded_solid) && chart.border.as_ref().is_none_or(|stroke| stroke.color.alpha == 0)
         && chart.outer_shadow.is_none_or(|shadow| shadow.color.alpha == 0)
     {
         let unit = WORD_CHART_EMU_PER_PIXEL;
@@ -519,6 +520,11 @@ pub fn word_chart_png_area(chart: &Chart, frame: EmuRect) -> EmuRect {
             pixels.saturating_mul(unit)
         };
         let (w, h) = (whole_pixels(frame.width), whole_pixels(frame.height));
+        if rounded_solid {
+            // WPS rounds the unoutlined, rounded frame to whole pixels
+            // with surplus pixels on the far edges.
+            return EmuRect::new(0, 0, w, h);
+        }
         return EmuRect::new((frame.width - w) / 2, (frame.height - h) / 2, w, h);
     }
     let mut bounds = word_chart_png_bounds(frame, chart.border.as_ref(), chart.outer_shadow);
@@ -1027,9 +1033,13 @@ fn wrap_measured_text(text: &str, max_width: f32, measure: impl Fn(&str) -> f32)
     if out_lines.is_empty() { text.to_string() } else { out_lines.join("\n") }
 }
 
-fn wrapped_title_text(title: &ibis_doc_model::ChartTitle, w: f32, px_per_point: f32, res: &Resources) -> String {
+fn wrapped_title_text(chart: &Chart, title: &ibis_doc_model::ChartTitle, w: f32, px_per_point: f32, res: &Resources) -> String {
     let max_w = match title.at {
         Some((fx, _)) => w - fx as f32 / 100_000.0 * w - 6.0 * px_per_point,
+        // Word doughnuts leave side margins around the automatic title box.
+        // Use the same wrapping width when reserving the plot and legend bands.
+        None if chart.word_layout && !chart.groups.is_empty()
+            && chart.groups.iter().all(|group| matches!(group.kind, ChartType::Doughnut { .. })) => 0.8 * w,
         None => w - 2.0 * CHART_PADDING_PT * px_per_point,
     };
     wrap_text_to_width(&title.text, max_w.max(w * 0.2), &title.style, px_per_point, res)
@@ -1759,7 +1769,20 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                 _ => false,
             }
             && legend.overlay != Some(true)
-    }).map(|legend| (legend.side, legend_element(chart, legend, w, h, px_per_point, res, word_pie, None)));
+            && legend.layout.is_none_or(|rect| {
+                // A manually moved legend keeps its original legendPos.
+                // Reserve the axis band only if its actual box is on that edge.
+                let bounds = Area::of(rect, w, h);
+                let legend_center_y = bounds.y + bounds.h / 2.0;
+                let plot_center_y = plot.y + plot.h / 2.0;
+                bounds.x < plot.right() && bounds.right() > plot.x
+                    && match legend.side {
+                        Side::Top => legend_center_y <= plot_center_y,
+                        Side::Bottom => legend_center_y >= plot_center_y,
+                        _ => false,
+                    }
+            })
+    }).map(|legend| (legend.side, legend_element(chart, legend, w, h, px_per_point, res, word_pie, None, None)));
     let bottom_legend_bounds = reserved_legend.as_ref().filter(|(side, _)| *side == Side::Bottom)
         .map(|(_, (_, bounds))| *bounds);
     let word_table_left = data_table.filter(|_| {
@@ -2354,7 +2377,12 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     let origin = crop.y as f32 * scale;
                     origin + (((plot.bottom() - origin) / pixel).floor() - 1.0) * pixel
                 });
-                let column_pixels = column_crop.filter(|_| !stacked && s.at(base_value) == 0.0).map(|crop| {
+                let transparent_column_crop = raster_crop.filter(|_| {
+                    word_bar && !horizontal && depth.is_none() && chart.ex.is_none()
+                        && matches!(chart.background, Fill::None | Fill::Solid(Color { alpha: 0, .. }))
+                        && matches!(chart.plot_background, Fill::None | Fill::Solid(Color { alpha: 0, .. }))
+                });
+                let column_pixels = column_crop.or(transparent_column_crop).filter(|_| !stacked && s.at(base_value) == 0.0).map(|crop| {
                     let native = WORD_CHART_EMU_PER_PIXEL as f32 * scale;
                     let x = crop.x as f32 * scale;
                     let y = crop.y as f32 * scale;
@@ -2446,6 +2474,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                             if let Some((snap_x, snap_y, bottom)) = column_pixels
                                 && let Fill::Solid(color) = fill
                                 && color.alpha == 255 && !styled && stroke.is_none() && series.inner_shadow.is_none()
+                                && (column_crop.is_some() || visible_box_shadow(shadow).is_none())
                                 && v1 >= plot.y && v1 <= v0
                             {
                                 let (left, right, top) = (snap_x(a), snap_x(b), snap_y(v1).max(plot.y));
@@ -3000,7 +3029,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                         let Some(value) = value.map(|n| n.0) else { continue };
                         let magnitude = pie_magnitude(value, word_3d);
                         // Zero-width Word slices affect the fit and can expose a radial wall across a gap.
-                        if magnitude == 0.0 && !(word_3d && value == 0.0) {
+                        if magnitude == 0.0 && !(value == 0.0 && (word_3d || word_doughnut)) {
                             continue;
                         }
                         let sweep = (magnitude / total) as f32 * 360.0;
@@ -3105,8 +3134,10 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     };
                     for i in order {
                         let Slice { index: ci, value, start: a0, end: a1, steps, explosion, full_circle, fill, transparent } = slices[i];
-                        let has_arc = !word_3d || a1 > a0;
-                        let full_circle = if word_3d { full_circle } else { slices.len() == 1 };
+                        // A zero-valued doughnut point can have a label at the sector seam.
+                        let zero_label = word_doughnut && value == 0.0;
+                        let has_arc = (!word_3d && !zero_label) || a1 > a0;
+                        let full_circle = if word_3d || word_doughnut { full_circle } else { slices.len() == 1 };
                         let pull = explosion * radius;
                         let first_side = marks.len();
                         let first_outer = outer_walls.len();
@@ -3340,7 +3371,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                         {
                             shadows.push(mark);
                         }
-                        if !has_arc {
+                        if !has_arc && !zero_label {
                             continue;
                         }
                         // A label moved by hand (`c:manualLayout`) is a move from the place Excel would put it outside the pie, not from
@@ -3444,7 +3475,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                                 {
                                     movable_round_labels.push((before, false));
                                 }
-                                if matches!(group.kind, ChartType::Doughnut { .. }) && settings.leader_line.is_some() {
+                                if has_arc && matches!(group.kind, ChartType::Doughnut { .. }) && settings.leader_line.is_some() {
                                     round_labels.push((before, outer, at((inner + radius) / 2.0, mid, 0.0)));
                                 }
                             }
@@ -4140,6 +4171,19 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
         marks.push(Mark::Clip(None));
     }
     // Axis lines and category labels, above the marks.
+    let draw_major_ticks = chart.word_layout && depth.is_none();
+    let major_tick = |marks: &mut Vec<Mark>, axis: &Axis, point: (f32, f32), outward: (f32, f32), line: &Stroke| {
+        let length = 3.75 * px_per_point;
+        let at = |distance: f32| (point.0 + distance * outward.0, point.1 + distance * outward.1);
+        let mut endpoints = [
+            at(if axis.ticks_inside { -length } else { 0.0 }),
+            at(if axis.ticks_outside { length } else { 0.0 }),
+        ];
+        if outward.0 < 0.0 || outward.1 < 0.0 {
+            endpoints.swap(0, 1);
+        }
+        push_raster_axis_line(marks, endpoints[0], endpoints[1], line, scale, axis_crop);
+    };
     if !chart.groups.iter().any(is_radar) && !chart.groups.iter().any(is_of_pie) && !chart.groups.iter().any(|g| matches!(g.kind, ChartType::Surface { is_3d: true, .. })) {
         if let Some(axis) = category_axis {
             let crossed_line = chart.word_layout && !horizontal && chart.ex.is_none()
@@ -4167,6 +4211,33 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                 let base = crossing().unwrap_or(if horizontal { plot.x } else { plot.bottom() });
                 let (a, b) = if horizontal { ((base, plot.y), (base, plot.bottom())) } else { ((plot.x, base), (plot.right(), base)) };
                 push_raster_axis_line(&mut marks, a, b, line, scale, column_crop.or(axis_crop));
+                if draw_major_ticks && (axis.ticks_inside || axis.ticks_outside) {
+                    let crossing_axis = axis.cross_axis_id.and_then(|id| {
+                        chart.axes.iter().find(|a| a.source_id == Some(id) || a.id == id)
+                    }).or_else(|| category_group.and_then(|group| value_axis(chart, group)));
+                    let between_categories = time.is_none() && crossing_axis.and_then(|a| a.cross_between)
+                        .unwrap_or_else(|| category_group.is_some_and(|group| matches!(group.kind, ChartType::Bar { .. })));
+                    let outward = if horizontal {
+                        (if axis.side == Side::Right { 1.0 } else { -1.0 }, 0.0)
+                    } else {
+                        (0.0, if axis.side == Side::Top { -1.0 } else { 1.0 })
+                    };
+                    let start = if horizontal { plot.y } else { plot.x };
+                    let end = if horizontal { plot.bottom() } else { plot.right() };
+                    let count = categories + usize::from(between_categories);
+                    for i in 0..count {
+                        let position = if between_categories {
+                            start + i as f32 * band_len
+                        } else {
+                            let (start, length) = band(i);
+                            start + length / 2.0
+                        };
+                        if position >= start - 0.01 && position <= end + 0.01 {
+                            let point = if horizontal { (base, position) } else { (position, base) };
+                            major_tick(&mut marks, axis, point, outward, line);
+                        }
+                    }
+                }
             }
             if axis.show_labels {
                 // The distance of the labels from the axis (`lblOffset`, ECMA-376 21.2.2.101: a percentage of the default distance). PowerPoint for Windows (the axis's place for
@@ -4412,6 +4483,21 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                 }
             };
             push_raster_axis_line(&mut marks, a, b, line, scale, axis_crop);
+            if draw_major_ticks && (axis.ticks_inside || axis.ticks_outside)
+                && let Some((_, tick_scale)) = x_scales.iter().chain(&scales).find(|(id, _)| *id == axis.id)
+            {
+                let along_x = a.1 == b.1;
+                let outward = if along_x {
+                    (0.0, if axis.side == Side::Top { -1.0 } else { 1.0 })
+                } else {
+                    (if axis.side == Side::Right { 1.0 } else { -1.0 }, 0.0)
+                };
+                for tick in tick_scale.ticks() {
+                    let t = tick_scale.at(tick);
+                    let point = if along_x { (plot.x + t * plot.w, a.1) } else { (a.0, plot.bottom() - t * plot.h) };
+                    major_tick(&mut marks, axis, point, outward, line);
+                }
+            }
         }
     }
 
@@ -4634,7 +4720,8 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
         place_chart_labels(&mut labels, &movable_line_labels, &fixed, plot, px_per_point, res, None);
     }
     let legend = reserved_legend.map(|(_, legend)| legend).or_else(|| chart.legend.as_ref().map(|legend| {
-        legend_element(chart, legend, w, h, px_per_point, res, word_pie, picture_column_em.map(|_| plot.y + plot.h / 2.0))
+        legend_element(chart, legend, w, h, px_per_point, res, word_pie,
+            picture_column_em.map(|_| plot.y + plot.h / 2.0), Some(plot.bottom()))
     })).map(|(element, bounds)| {
         if !chart.word_layout {
             return element;
@@ -5499,7 +5586,7 @@ fn word_pie_plot(chart: &Chart, w: f32, h: f32, px_per_point: f32, res: &Resourc
     };
     let (mut left, mut top, mut right, mut bottom) = (leading_pad, leading_pad, w - pad, h - pad);
     if let Some(title) = chart.title.as_ref().filter(|_| !chart.title_overlay) {
-        let text = wrapped_title_text(title, w, px_per_point, res);
+        let text = wrapped_title_text(chart, title, w, px_per_point, res);
         let lines = text.lines().count().max(1) as f32;
         let size = title.style.size as f32 / 100.0 * px_per_point;
         // A manually placed title reserves the same layout band as an automatic one.
@@ -5754,7 +5841,7 @@ fn automatic_plot(chart: &Chart, w: f32, h: f32, px_per_point: f32, res: &Resour
     let has_title = chart.title.as_ref().is_some_and(|t| !chart.title_overlay && t.at.is_none_or(|(_, fy)| fy < 25_000));
     let title_band = |pad: f32| {
         chart.title.as_ref().filter(|t| !chart.title_overlay && t.at.is_none_or(|(_, fy)| fy < 25_000)).map_or(0.0, |t| {
-            let lines = wrapped_title_text(t, w, px_per_point, res).lines().count().max(1) as f32;
+            let lines = wrapped_title_text(chart, t, w, px_per_point, res).lines().count().max(1) as f32;
             let text_h = lines * t.style.size as f32 / 100.0 * px_per_point * 1.2;
             match t.at {
                 Some((_, fy)) => fy as f32 / 100_000.0 * h + text_h,
@@ -6093,7 +6180,7 @@ fn automatic_plot(chart: &Chart, w: f32, h: f32, px_per_point: f32, res: &Resour
     if has_title {
         let pad = CHART_PADDING_PT * px_per_point;
         let top = chart.title.as_ref().map_or(0.0, |t| {
-            let lines = wrapped_title_text(t, w, px_per_point, res).lines().count().max(1) as f32;
+            let lines = wrapped_title_text(chart, t, w, px_per_point, res).lines().count().max(1) as f32;
             let line_h = t.style.size as f32 / 100.0 * px_per_point * 1.2;
             2.0 * pad + (lines + 1.0) * line_h
         });
@@ -7185,7 +7272,7 @@ fn paint_word_pie_soft_label(
 /// or centred at the top.
 fn title_label(chart: &Chart, w: f32, h: f32, px_per_point: f32, res: &Resources) -> Option<Label> {
     let title = chart.title.as_ref()?;
-    let text = wrapped_title_text(title, w, px_per_point, res);
+    let text = wrapped_title_text(chart, title, w, px_per_point, res);
     let lines = text.lines().count().max(1) as f32;
     let height = label_line(&text, &title.style, px_per_point, res) * lines;
     let (x, y, anchor) = match title.at {
@@ -7387,6 +7474,12 @@ fn legend_names(chart: &Chart, legend: &ibis_doc_model::Legend) -> Vec<String> {
     names.into_iter().enumerate().filter(|(i, _)| !legend.hidden.contains(i)).map(|(_, n)| n).collect()
 }
 
+fn word_point_line_legend_metrics(chart: &Chart, legend: &ibis_doc_model::Legend, size: f32) -> Option<(f32, f32, f32)> {
+    (chart.word_layout && legend.layout.is_none() && legend.side == Side::Bottom
+        && legend_point_group(chart, legend).is_some_and(|group| group.kind == ChartType::Line))
+        .then_some((size * 2.1, size * 0.25, size * 0.32))
+}
+
 /// The rows an automatic legend above or below the plot wraps into (one
 /// when its entries fit a row; else a grid of as many columns as fit).
 /// Whether this legend wraps by the chart's padding: one of a PowerPoint chart, above or below the plot, laid out automatically.
@@ -7402,6 +7495,50 @@ fn legend_rows(chart: &Chart, legend: &ibis_doc_model::Legend, w: f32, px_per_po
 fn legend_lines(chart: &Chart, legend: &ibis_doc_model::Legend, w: f32, px_per_point: f32, res: &Resources) -> f32 {
     let (rows, column) = legend_layout(chart, legend, w, px_per_point, res);
     rows as f32 * if column { LEGEND_ENTRY_PITCH / 1.5 } else { 1.0 }
+}
+
+/// Fit a dense Word line legend in its manually placed bottom rectangle.
+fn word_dense_line_legend_grid(
+    chart: &Chart, legend: &ibis_doc_model::Legend, frame: (f32, f32), px_per_point: f32, res: &Resources,
+) -> Option<(Vec<f32>, usize)> {
+    let area = Area::of(legend.layout?, frame.0, frame.1);
+    if !chart.word_layout || legend.side != Side::Bottom || legend.overlay == Some(true)
+        || !matches!(chart.background, Fill::None | Fill::Solid(Color { alpha: 0, .. }))
+        || !matches!(chart.plot_background, Fill::None | Fill::Solid(Color { alpha: 0, .. }))
+        || chart.groups.is_empty() || chart.groups.iter().any(|group| group.kind != ChartType::Line || group.three_d.is_some())
+        || legend_point_group(chart, legend).is_some()
+    {
+        return None;
+    }
+    let names = legend_names(chart, legend);
+    if names.len() < 8 || names.iter().any(|name| name.is_empty() || name.contains('\n')) {
+        return None;
+    }
+    let size = legend.text.size as f32 / 100.0 * px_per_point;
+    let key_and_label_gap = size * (2.44 + 0.37);
+    let gap = size * LEGEND_MIN_GAP;
+    let widths: Vec<_> = names.iter().map(|name| {
+        key_and_label_gap + res.text_width(name, &chart_font(&legend.text, name, res), size)
+    }).collect();
+    let pitch = widths.iter().copied().fold(0.0, f32::max) + gap;
+    let limit = ((area.w + gap) / (key_and_label_gap + gap).max(1.0)).floor().max(0.0) as usize;
+    (2..=limit.min(widths.len() - 1)).rev().find_map(|count| {
+        let rows = widths.len().div_ceil(count);
+        if rows as f32 * size * 0.95 > area.h {
+            return None;
+        }
+        if count as f32 * pitch <= area.w {
+            return Some((vec![pitch; count], rows));
+        }
+        let mut columns = vec![0.0_f32; count];
+        for (index, width) in widths.iter().copied().enumerate() {
+            columns[index % count] = columns[index % count].max(width);
+        }
+        for width in &mut columns[..count - 1] {
+            *width += gap;
+        }
+        (columns.iter().sum::<f32>() <= area.w).then_some((columns, rows))
+    })
 }
 
 /// Key size, key-to-text gap and entry gap measured from WPS pie legends.
@@ -7555,7 +7692,9 @@ fn legend_layout(chart: &Chart, legend: &ibis_doc_model::Legend, w: f32, px_per_
     let has_line = chart.groups.iter().any(|g| g.kind == ChartType::Line);
     let excel_key = chart.excel_layout && has_line;
     let word_pie = chart.is_word_3d_pie();
-    let (key, entry_gap) = if word_pie {
+    let (key, entry_gap) = if let Some((key, gap, entry_gap)) = word_point_line_legend_metrics(chart, legend, size) {
+        (key + gap, entry_gap)
+    } else if word_pie {
         let (key, gap, entry_gap) = word_pie_legend_metrics(size, px_per_point, true);
         (key + gap, entry_gap)
     } else {
@@ -7624,10 +7763,14 @@ fn side_legend_area(chart: &Chart, legend: &ibis_doc_model::Legend, w: f32, h: f
 
 fn legend_element(
     chart: &Chart, legend: &ibis_doc_model::Legend, w: f32, h: f32, px_per_point: f32,
-    res: &Resources, word_pie: bool, picture_column_center: Option<f32>,
+    res: &Resources, word_pie: bool, picture_column_center: Option<f32>, plot_bottom: Option<f32>,
 ) -> (Div, Area) {
     // Pies list their slices; other charts their series.
     let round = chart.groups.iter().find(|g| is_round(g));
+    let point_group = legend_point_group(chart, legend);
+    let word_point_line = chart.word_layout && point_group.is_some_and(|group| group.kind == ChartType::Line);
+    let word_doughnut = chart.word_layout
+        && round.is_some_and(|group| matches!(group.kind, ChartType::Doughnut { .. }));
     let implicit_word_pie = word_pie && round.and_then(|group| group.three_d).is_some_and(|view| view.implicit);
     let surface = chart.groups.iter().find(|g| is_surface(g));
     // Each entry's name, colour and, for a line, its series (whose line and
@@ -7648,14 +7791,16 @@ fn legend_element(
             })
             .collect()
     } else {
-        let point_group = legend_point_group(chart, legend);
         let point_series = point_group.and_then(|g| g.series.first());
         match point_series {
             Some(series) if point_group.is_some_and(|g| g.kind == ChartType::Line) => series
                 .categories
                 .iter()
                 .enumerate()
-                .map(|(i, name)| (name.clone(), point_stroke(series, i).map(|s| hsla(s.color)).or_else(|| series_color(series)), Some((series, false, 0)), None))
+                .map(|(i, name)| {
+                    let color = point_stroke(series, i).map(|stroke| hsla(stroke.color)).or_else(|| series_color(series));
+                    (name.clone(), color, Some((series, false, if word_point_line { i } else { 0 })), None)
+                })
                 .collect(),
             Some(series) => series
                 .categories
@@ -7663,7 +7808,9 @@ fn legend_element(
                 .enumerate()
                 .map(|(i, name)| {
                     let fill = point_fill(series, i);
-                    (name.clone(), pie_legend_color(series, i, fill, implicit_word_pie), None, Some((fill, word_pie.then(|| point_stroke(series, i)).flatten())))
+                    let gradient = matches!(fill, Fill::Linear { .. } | Fill::Path { .. } | Fill::TileLinear { .. });
+                    let stroke = (word_pie || word_doughnut && gradient).then(|| point_stroke(series, i)).flatten();
+                    (name.clone(), pie_legend_color(series, i, fill, implicit_word_pie), None, Some((fill, stroke)))
                 })
                 .collect(),
             None => chart
@@ -7707,6 +7854,7 @@ fn legend_element(
     };
     let mut entries: Vec<_> = entries.into_iter().enumerate().filter(|(i, _)| !legend.hidden.contains(i)).map(|(_, e)| e).collect();
     let size = legend.text.size as f32 / 100.0 * px_per_point;
+    let dense_line_grid = word_dense_line_legend_grid(chart, legend, (w, h), px_per_point, res);
     let word_auto = word_pie && legend.layout.is_none();
     let word_waterfall_top = is_word_waterfall(chart) && legend.layout.is_none() && legend.side == Side::Top;
     // Desktop WPS uses tighter spacing for a single automatic bottom row.
@@ -7750,7 +7898,7 @@ fn legend_element(
                 // An automatic legend follows the chart edge and scales with its keys.
                 let y = if legend.side == Side::Top {
                     let title_band = chart.title.as_ref().filter(|_| !chart.title_overlay).map_or(0.0, |title| {
-                        let lines = wrapped_title_text(title, w, px_per_point, res).lines().count().max(1) as f32;
+                        let lines = wrapped_title_text(chart, title, w, px_per_point, res).lines().count().max(1) as f32;
                         let title_size = title.style.size as f32 / 100.0 * px_per_point;
                         // YaHei reserves a taller title line for the same point size.
                         let line_pitch = if word_chart_uses_yahei(&title.text, &title.style) { 1.31 } else { 1.21 };
@@ -7772,7 +7920,7 @@ fn legend_element(
                 Some(title) => {
                     let wrapped;
                     let text = if chart.word_layout {
-                        wrapped = wrapped_title_text(title, w, px_per_point, res);
+                        wrapped = wrapped_title_text(chart, title, w, px_per_point, res);
                         wrapped.as_str()
                     } else {
                         &title.text
@@ -7860,7 +8008,10 @@ fn legend_element(
     } else {
         size * 0.65
     };
-    let (key_w, key_gap, entry_gap) = if word_pie {
+    let point_line_metrics = word_point_line_legend_metrics(chart, legend, size);
+    let (key_w, key_gap, entry_gap) = if let Some(metrics) = point_line_metrics {
+        metrics
+    } else if word_pie {
         let (key, gap, auto_gap) = word_pie_legend_metrics(size, px_per_point, word_auto && horizontal);
         (key, gap, if word_auto { auto_gap } else { size * 1.75 })
     } else if word_waterfall_top || picture_column_center.is_some() {
@@ -7876,7 +8027,7 @@ fn legend_element(
         let entry_gap = size * if legend.layout.is_some() { 1.75 } else { 0.56 };
         (key_w, key_gap, entry_gap)
     };
-    let min_gap = if word_auto || word_flat_bottom || word_waterfall_top || word_bar_top { entry_gap } else { size * 0.5 };
+    let min_gap = if point_line_metrics.is_some() || word_auto || word_flat_bottom || word_waterfall_top || word_bar_top { entry_gap } else { size * 0.5 };
     let widest = entries.iter().map(|(name, _, _, _)| key_w + key_gap + text_width(name, &legend.text, px_per_point)).fold(0.0, f32::max);
     // Entries stack when the legend is at a side (unless its box is wide
     // enough for them in a row), or when a row of the widest entry does
@@ -7916,7 +8067,7 @@ fn legend_element(
         && !column && visible > 1.0 && row_width > 2.0 * center_x.min(w - center_x) + 2.0;
     let word_auto_grid = chart.word_layout && horizontal && legend.layout.is_none() && !word_horizontal
         && !column && visible > 1.0 && row_least > area.w + 2.0;
-    let grid = word_grid.is_some() || word_auto_grid || word_manual_grid
+    let grid = dense_line_grid.is_some() || word_grid.is_some() || word_auto_grid || word_manual_grid
         || (!word_horizontal && !column && !fits_row && visible > 1.0 && row_least > area.w * if word_auto { 1.0 } else { 1.15 });
     // As many columns as the widest entry allows, and at least as many as
     // the box's height needs (its rows a line and a half apart); the box's
@@ -7929,7 +8080,8 @@ fn legend_element(
     // A wrapped automatic legend has aligned columns but occupies only
     // the space its contents need. Keep a margin on both sides of the block.
     let doughnut_columns = round.is_some_and(|group| matches!(group.kind, ChartType::Doughnut { .. }));
-    let compact_columns = (word_auto_grid && (round.is_none() || doughnut_columns) && chart.plot_area.is_none()
+    let compact_columns = dense_line_grid.as_ref().map(|(columns, _)| columns.clone()).or_else(|| {
+        (word_auto_grid && (round.is_none() || doughnut_columns) && chart.plot_area.is_none()
         && entries.iter().all(|(name, ..)| !name.is_empty())).then(|| {
         let widths: Vec<_> = entries.iter().map(|(name, ..)| key_w + key_gap + measured(name)).collect();
         let preferred_width = area.w * 0.72;
@@ -7976,7 +8128,7 @@ fn legend_element(
             let width = columns.iter().sum::<f32>();
             (width <= limit).then_some(columns)
         })
-    }).flatten();
+    }).flatten() });
     let grid_columns = word_grid.as_ref().map_or_else(|| {
         let columns = if word_auto_grid || word_manual_grid { by_width } else { by_width.max((visible / rows_fit).ceil()) };
         compact_columns.as_ref().map_or(columns.min(visible) as usize, Vec::len)
@@ -8000,18 +8152,40 @@ fn legend_element(
     // text run out of the chart. Fit these entries in a column instead.
     let inset = CHART_PADDING_PT * px_per_point;
     let frame_width = w - 2.0 * inset;
+    let ring_column_gap = key_gap + size / 6.0;
     let bounded_column = if chart.word_layout && horizontal && word_grid.is_none()
         && frame_width > key_w + key_gap + size
         && (measured_widest > frame_width + 2.0 || (word_manual_grid && measured_widest > w - 2.0))
     {
+        let ring_column = if doughnut_columns && legend.side == Side::Bottom && legend.layout.is_none()
+            && legend.overlay != Some(true)
+            && let Some(plot_bottom) = plot_bottom
+        {
+            let left = (0.054 * w).max(inset);
+            let width = w - left - inset;
+            let room = width - key_w - ring_column_gap;
+            let names: Vec<_> = entries.iter().map(|(name, ..)| wrap_measured_text(name, room, measured)).collect();
+            // Reserve a uniform slot for every entry, including wrapped lines.
+            let lines = names.iter().map(|name| name.lines().count()).max().unwrap_or(1) as f32;
+            let row_height = size * 2.75_f32.max(CHART_TEXT_LINE_HEIGHT * lines);
+            let height = row_height * names.len() as f32;
+            // The roomier column is anchored slightly lower than a compact row.
+            let y = (area.bottom() + size / 6.0).min(h - inset / 2.0) - height;
+            (room >= size && y >= plot_bottom + 0.25 * size)
+                .then_some((Area { x: left, y, w: width, h: height }, names, Some(row_height)))
+        } else {
+            None
+        };
         let room = frame_width - key_w - key_gap;
-        let names: Vec<_> = entries.iter().map(|(name, ..)| wrap_measured_text(name, room, measured)).collect();
-        let height: f32 = names.iter()
-            .map(|name| column_height.max(size * CHART_TEXT_LINE_HEIGHT * name.lines().count().max(1) as f32))
-            .sum();
-        (height <= h - 2.0 * inset).then(|| {
-            let y = if legend.side == Side::Bottom { area.bottom() - height } else { area.y };
-            (Area { x: inset, y: y.clamp(inset, h - inset - height), w: frame_width, h: height }, names)
+        ring_column.or_else(|| {
+            let names: Vec<_> = entries.iter().map(|(name, ..)| wrap_measured_text(name, room, measured)).collect();
+            let height: f32 = names.iter()
+                .map(|name| column_height.max(size * CHART_TEXT_LINE_HEIGHT * name.lines().count().max(1) as f32))
+                .sum();
+            (height <= h - 2.0 * inset).then(|| {
+                let y = if legend.side == Side::Bottom { area.bottom() - height } else { area.y };
+                (Area { x: inset, y: y.clamp(inset, h - inset - height), w: frame_width, h: height }, names, None)
+            })
         })
     } else {
         None
@@ -8021,7 +8195,9 @@ fn legend_element(
         // Keep the edge anchor while giving the width-constrained rows space.
         let rows = (visible / grid_columns as f32).ceil();
         let compact_height = compact_columns.is_some() && !doughnut_columns;
-        let height = if compact_height { rows * size * 1.5 } else { area.h.max(rows * size * 1.5).min(h - inset) };
+        let height = if dense_line_grid.is_some() {
+            area.h
+        } else if compact_height { rows * size * 1.5 } else { area.h.max(rows * size * 1.5).min(h - inset) };
         let y = if legend.side == Side::Bottom {
             area.bottom() - height
         } else if compact_columns.is_some() {
@@ -8033,20 +8209,23 @@ fn legend_element(
     } else {
         area
     };
-    let area = bounded_column.as_ref().map_or(area, |(area, _)| *area);
+    let area = bounded_column.as_ref().map_or(area, |(area, _, _)| *area);
+    let fixed_row_height = bounded_column.as_ref().and_then(|(_, _, height)| *height);
+    let key_gap = if fixed_row_height.is_some() { ring_column_gap } else { key_gap };
+    let wrapped_row_height = |name: &str| fixed_row_height.unwrap_or_else(|| {
+        column_height.max(size * CHART_TEXT_LINE_HEIGHT * name.lines().count().max(1) as f32)
+    });
     let column = column || bounded;
     let grid = grid && !bounded;
     let item_count = word_grid.as_ref().map_or(entries.len(), |grid| grid.columns * grid.rows);
     let max_legend_text = area.w - key_w - key_gap - size * 0.5;
-    let wrapped_names = if let Some((_, names)) = bounded_column {
+    let wrapped_names = if let Some((_, names, _)) = bounded_column {
         Some(names)
     } else if chart.word_layout && !horizontal && column && max_legend_text >= size
         && entries.iter().any(|(name, ..)| measured(name) > max_legend_text + 1.0)
     {
         let names: Vec<_> = entries.iter().map(|(name, ..)| wrap_measured_text(name, max_legend_text, measured)).collect();
-        let block_height: f32 = names.iter()
-            .map(|name| column_height.max(size * CHART_TEXT_LINE_HEIGHT * name.lines().count().max(1) as f32))
-            .sum();
+        let block_height: f32 = names.iter().map(|name| wrapped_row_height(name)).sum();
         let center = area.y + area.h / 2.0;
         let available_height = 2.0 * center.min(h - center);
         (block_height <= available_height).then_some(names)
@@ -8058,9 +8237,7 @@ fn legend_element(
     // measured content extends beyond that box.
     let (block_width, block_height) = if let Some(names) = &wrapped_names {
         let width = names.iter().flat_map(|name| name.lines()).map(measured).fold(0.0, f32::max);
-        let height = names.iter()
-            .map(|name| column_height.max(size * CHART_TEXT_LINE_HEIGHT * name.lines().count().max(1) as f32))
-            .sum();
+        let height = names.iter().map(|name| wrapped_row_height(name)).sum();
         (key_w + key_gap + width, height)
     } else if let Some(grid) = &word_grid {
         (grid.width, grid.row_height(size) * grid.rows as f32)
@@ -8070,7 +8247,8 @@ fn legend_element(
             || grid_width * (grid_columns - 1) as f32 + grid_width.max(measured_widest),
             |columns| columns.iter().sum(),
         );
-        (width, area.h.max(rows * size * CHART_TEXT_LINE_HEIGHT))
+        let height = if dense_line_grid.is_some() { area.h } else { area.h.max(rows * size * CHART_TEXT_LINE_HEIGHT) };
+        (width, height)
     } else if column {
         (measured_widest, visible * column_height.max(size * CHART_TEXT_LINE_HEIGHT))
     } else {
@@ -8107,12 +8285,15 @@ fn legend_element(
                 div().relative().flex_shrink_0().w(px(key_w)).h(px(size)).children(dashes)
             }
             Some((series, is_radar_marker, index)) => {
-                let thickness = series.stroke.as_ref().map_or(1.0, |st| st.width as f32 * px_per_point / EMU_PER_POINT as f32).max(0.5);
+                let stroke = if word_point_line { point_stroke(series, index) } else { series.stroke.as_ref() };
+                let thickness = stroke.map_or(1.0, |st| st.width as f32 * px_per_point / EMU_PER_POINT as f32).max(0.5);
                 let has_marker = series.marker.as_ref().is_some_and(|m| m.symbol != MarkerSymbol::None) || is_radar_marker;
                 let marker = if has_marker {
                     let symbol = series.marker.as_ref().map_or(MarkerSymbol::Circle, |m| m.symbol);
                     let d = series.marker.as_ref().map_or(size * 0.5, |m| (m.size as f32 * px_per_point).min(size * 0.6));
-                    let fill = series.marker.as_ref().and_then(|m| background_color(&m.fill)).or(color);
+                    let fill = series.marker.as_ref().and_then(|m| {
+                        background_color(if word_point_line { marker_fill(series, index, m) } else { &m.fill })
+                    }).or(color);
                     // The shapes a box cannot show (a diamond, a triangle, strokes) are painted.
                     let plain = series.marker.as_ref().is_none_or(|m| {
                         matches!(m.source.as_ref().and_then(|s| s.symbol), None | Some(ibis_doc_model::MarkerSourceSymbol::Circle | ibis_doc_model::MarkerSourceSymbol::Square))
@@ -8144,11 +8325,14 @@ fn legend_element(
                     .flex_shrink_0()
                     .w(px(key_w))
                     .h(px(size))
-                    .children((series.stroke.is_some() || !has_marker).then(|| key_line(series.stroke.as_ref(), key_w, size, thickness, color)).into_iter().flatten())
+                    .children((stroke.is_some() || !has_marker).then(|| key_line(stroke, key_w, size, thickness, color)).into_iter().flatten())
                     .children(marker)
             }
             None => match key_style {
                 Some((fill, stroke)) if word_pie => word_legend_swatch(fill, color, stroke, (key_w, key_w), size * 0.65, px_per_point, res),
+                Some((fill @ (Fill::Linear { .. } | Fill::Path { .. } | Fill::TileLinear { .. }), stroke)) if word_doughnut => {
+                    word_legend_swatch(fill, color, stroke, (key_w, key_height), key_height, px_per_point, res)
+                }
                 Some((fill @ Fill::Pattern { .. }, stroke)) if chart.word_layout => {
                     word_legend_swatch(fill, color, stroke, (key_w, key_height), key_height, px_per_point, res)
                 }
@@ -8198,7 +8382,7 @@ fn legend_element(
         };
         // A column divides the box's height evenly between its entries.
         let height = if wrapped_side {
-            column_height.max(size * CHART_TEXT_LINE_HEIGHT * name.lines().count().max(1) as f32)
+            wrapped_row_height(name)
         } else {
             column_height
         };
@@ -8214,7 +8398,11 @@ fn legend_element(
         let mut items = items.into_iter().peekable();
         let row_count = word_grid.as_ref().map_or_else(|| (visible / per_row as f32).ceil().max(1.0), |grid| grid.rows as f32);
         // The rows share the box's height evenly, as a column's entries do.
-        let row_h = (area.h / row_count).max(size * CHART_TEXT_LINE_HEIGHT);
+        let row_h = if let Some((_, rows)) = dense_line_grid {
+            area.h / rows as f32
+        } else {
+            (area.h / row_count).max(size * CHART_TEXT_LINE_HEIGHT)
+        };
         while items.peek().is_some() {
             rows.push(div().flex().flex_row().items_center().h(px(row_h)).children(items.by_ref().take(per_row).collect::<Vec<_>>()));
         }
@@ -8232,7 +8420,7 @@ fn legend_element(
             .children(items)
     };
     let bounds = Area {
-        x: area.x + (area.w - block_width) / 2.0,
+        x: if fixed_row_height.is_some() { area.x } else { area.x + (area.w - block_width) / 2.0 },
         y: area.y + (area.h - block_height) / 2.0,
         w: block_width,
         h: block_height,
@@ -8244,7 +8432,7 @@ fn legend_element(
         .w(px(area.w))
         .h(px(area.h))
         .flex()
-        .justify_center()
+        .when(fixed_row_height.is_none(), |d| d.justify_center())
         .items_center()
         .child(block);
     (element, bounds)
@@ -8652,7 +8840,8 @@ fn draw_error_bars(
         hsla(ibis_doc_model::Color::opaque(ibis_doc_model::Rgb(0x434343)))
     });
     let stroke_width = eb.stroke.as_ref().map(|s| s.width as f32 * scale).unwrap_or(1.0 * scale).max(1.0);
-    let cap_w = 3.5 * scale;
+    // A four-point cap extends two points each way from the endpoint.
+    let cap_w = 2.0 * EMU_PER_POINT as f32 * scale;
 
     for &(ci, val, sx, sy) in points {
         let (err_plus, err_minus) = match eb.val_type {

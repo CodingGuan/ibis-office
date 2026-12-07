@@ -644,6 +644,11 @@ pub struct Axis {
     /// Major tick marks reach out from the axis (`majorTickMark` "out" or
     /// "cross"), between it and its labels.
     pub ticks_outside: bool,
+    /// Major tick marks reach into the plot (`majorTickMark` "in" or "cross").
+    pub ticks_inside: bool,
+    /// Whether the crossing category axis is divided between categories.
+    /// None leaves the position to the chart's default.
+    pub cross_between: Option<bool>,
     pub line: Option<Stroke>,
     pub gridlines: Option<Stroke>,
     /// Lines at the minor unit between the major gridlines (`c:minorGridlines`).
