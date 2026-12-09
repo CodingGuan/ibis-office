@@ -6455,8 +6455,9 @@ fn chart_data_table_save_and_reopen_roundtrip() {
         show_vert_border: true,
         show_outline: true,
         show_keys: true,
+        border: None,
     };
-    chart_with_table.data_table = Some(dt1);
+    chart_with_table.data_table = Some(dt1.clone());
 
     d.execute(vec![Command::SetShapeKind {
         slide: s,
@@ -6471,7 +6472,7 @@ fn chart_data_table_save_and_reopen_roundtrip() {
         ShapeKind::Chart(c) => Some((**c).clone()),
         _ => None,
     }).unwrap();
-    assert_eq!(read_chart.data_table, Some(dt1));
+    assert_eq!(read_chart.data_table, Some(dt1.clone()));
 
     // 3. データテーブルの設定変更（凡例キーなし、水平罫線なし、外枠なし）
     let dt2 = ChartDataTable {
@@ -6479,9 +6480,10 @@ fn chart_data_table_save_and_reopen_roundtrip() {
         show_vert_border: true,
         show_outline: false,
         show_keys: false,
+        border: None,
     };
     let mut chart_with_table2 = initial_chart.clone();
-    chart_with_table2.data_table = Some(dt2);
+    chart_with_table2.data_table = Some(dt2.clone());
     d.execute(vec![Command::SetShapeKind {
         slide: s,
         shape: shape_id,
@@ -6494,7 +6496,7 @@ fn chart_data_table_save_and_reopen_roundtrip() {
         ShapeKind::Chart(c) => Some((**c).clone()),
         _ => None,
     }).unwrap();
-    assert_eq!(read_chart2.data_table, Some(dt2));
+    assert_eq!(read_chart2.data_table, Some(dt2.clone()));
 
     // 4. データテーブルを削除 (None)
     d.execute(vec![Command::SetShapeKind {
@@ -6517,14 +6519,14 @@ fn chart_data_table_save_and_reopen_roundtrip() {
         ShapeKind::Chart(c) => Some((**c).clone()),
         _ => None,
     }).unwrap();
-    assert_eq!(ch_undo1.data_table, Some(dt2));
+    assert_eq!(ch_undo1.data_table, Some(dt2.clone()));
 
     assert!(d.undo()); // back to dt1
     let ch_undo2 = d.presentation().slide(s).unwrap().shapes.iter().find_map(|sh| match &sh.kind {
         ShapeKind::Chart(c) => Some((**c).clone()),
         _ => None,
     }).unwrap();
-    assert_eq!(ch_undo2.data_table, Some(dt1));
+    assert_eq!(ch_undo2.data_table, Some(dt1.clone()));
 
     assert!(d.undo()); // back to initial (None)
     let ch_undo3 = d.presentation().slide(s).unwrap().shapes.iter().find_map(|sh| match &sh.kind {
@@ -6540,7 +6542,7 @@ fn chart_data_table_save_and_reopen_roundtrip() {
         ShapeKind::Chart(c) => Some((**c).clone()),
         _ => None,
     }).unwrap();
-    assert_eq!(ch_redo.data_table, Some(dt2));
+    assert_eq!(ch_redo.data_table, Some(dt2.clone()));
 }
 
 #[test]

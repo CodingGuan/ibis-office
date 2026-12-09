@@ -644,6 +644,11 @@ pub struct Axis {
     /// Major tick marks reach out from the axis (`majorTickMark` "out" or
     /// "cross"), between it and its labels.
     pub ticks_outside: bool,
+    /// Major tick marks reach into the plot (`majorTickMark` "in" or "cross").
+    pub ticks_inside: bool,
+    /// Whether the crossing category axis is divided between categories.
+    /// None leaves the position to the chart's default.
+    pub cross_between: Option<bool>,
     pub line: Option<Stroke>,
     pub gridlines: Option<Stroke>,
     /// Lines at the minor unit between the major gridlines (`c:minorGridlines`).
@@ -726,12 +731,14 @@ pub enum DispBlanksAs {
 }
 
 /// A chart's data table (`c:dTable`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChartDataTable {
     pub show_horz_border: bool,
     pub show_vert_border: bool,
     pub show_outline: bool,
     pub show_keys: bool,
+    /// Absent uses the default grid. An explicit empty stroke hides the grid.
+    pub border: Option<Option<Stroke>>,
 }
 
 impl Default for ChartDataTable {
@@ -741,6 +748,7 @@ impl Default for ChartDataTable {
             show_vert_border: true,
             show_outline: true,
             show_keys: false,
+            border: None,
         }
     }
 }

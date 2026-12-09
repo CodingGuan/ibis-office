@@ -4141,7 +4141,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
     expected.cell_refs = new.cell_refs.clone();
     expected.disp_blanks_as = new.disp_blanks_as;
     expected.plot_vis_only = new.plot_vis_only;
-    expected.data_table = new.data_table;
+    expected.data_table = new.data_table.clone();
     expected.style = new.style;
     expected.plot_background = new.plot_background.clone();
     if &expected != new {

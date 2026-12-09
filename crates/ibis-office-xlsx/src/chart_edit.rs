@@ -880,11 +880,11 @@ impl BaseEditor {
                 c.data_table = match layout {
                     4 => Some(ChartDataTable {
                         show_keys: true,
-                        ..c.data_table.unwrap_or_default()
+                        ..c.data_table.take().unwrap_or_default()
                     }),
                     5 => Some(ChartDataTable {
                         show_keys: false,
-                        ..c.data_table.unwrap_or_default()
+                        ..c.data_table.take().unwrap_or_default()
                     }),
                     _ => None,
                 };
@@ -1901,7 +1901,7 @@ impl BaseEditor {
         let titled = chart.title.is_some();
         let legend = chart.legend.as_ref().map(|l| l.source_position.unwrap_or(LegendPosition::Right));
         let has_data_table = chart.data_table.is_some();
-        let dt = chart.data_table.unwrap_or_default();
+        let dt = chart.data_table.as_ref().cloned().unwrap_or_default();
         let dt_keys = dt.show_keys;
         let dt_horz = dt.show_horz_border;
         let dt_vert = dt.show_vert_border;
