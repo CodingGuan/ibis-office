@@ -12,7 +12,7 @@ use crate::ext::*;
 
 pub(crate) fn all() -> Vec<(&'static str, fn())> {
     vec![
-        ("docx::issue116_marks_glyphs_follow_word", marks_glyphs),
+        ("docx::issue116_marks_glyphs_all_languages", marks_glyphs),
         ("docx::issue116_line_break_at_the_end_moves_the_caret", line_break_at_end),
         ("docx::issue116_page_break_is_a_paragraph_of_its_own", page_break),
         ("docx::issue116_tab_after_a_bullet_is_marked", bullet_tab),
@@ -58,13 +58,12 @@ fn marks_on(s: &mut Scenario) {
     }
 }
 
-/// Item 1: Japanese Word shows ↵ for a paragraph's end and ↓ for a line break, the other languages ¶ and ↵.
+/// Item 1: All interface languages use ↵ for paragraph ends and ↓ for manual line breaks.
 fn marks_glyphs() {
+    assert_eq!(crate::doc_ui::MARK_GLYPHS, ("↵", "↓"));
     if !have_file() {
         return;
     }
-    assert_eq!(crate::doc_ui::mark_glyphs(true), ("\u{21b5}", "\u{2193}"));
-    assert_eq!(crate::doc_ui::mark_glyphs(false), ("\u{b6}", "\u{21b5}"));
     let mut s = Scenario::open(FILE);
     i18n::show(Language::Japanese);
     marks_on(&mut s);

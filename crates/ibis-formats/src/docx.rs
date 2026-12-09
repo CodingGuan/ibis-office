@@ -2220,6 +2220,13 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                         }
                     }
                 }
+                "object" => {
+                    // Legacy OLE objects can carry a static VML preview alongside the payload.
+                    if let Some(picture) = self.vml_picture(node, rels) {
+                        read.in_run(r, node, 1);
+                        out.push(make(picture));
+                    }
+                }
                 "pict" => {
                     if let Some(shape) = self.vml_picture(node, rels).or_else(|| self.vml_shape(node)) {
                         read.in_run(r, node, 1);
@@ -2989,20 +2996,40 @@ fn parse_floating_anchor(holder: Node) -> Option<ibis_doc_model::FloatingAnchor>
 
     /// A VML shape (`w:pict` with a `v:rect`, `v:roundrect`, `v:oval` or `v:line`, the old drawing format), as a shape: its
     /// size, fill, outline, text box and place.
-    /// A picture of the old (VML) kind: `w:pict/v:shape` with a `v:imagedata` that names the picture (a part of
-    /// the package, a bitmap or a metafile) and a style of its own size (`width:450.75pt;height:258.75pt`), in
-    /// the text. One placed at a place of its own is left to `vml_shape`.
+    /// Import a VML image or an OLE object's preview using its image relationship.
     fn vml_picture(&mut self, pict: Node, rels: &Rels) -> Option<FlowRunKind> {
-        let shape = elements(pict).find(|n| n.tag_name().name() == "shape")?;
-        let data = child(shape, "imagedata")?;
+        let (shape, data) = elements(pict)
+            .filter(|n| n.tag_name().name() == "shape")
+            .find_map(|shape| Some((shape, child(shape, "imagedata")?)))?;
         let style = vml_style(shape.attribute("style").unwrap_or(""));
-        if style.get("position").is_some_and(|p| p == "absolute") {
-            return None;
-        }
         let length = |key: &str| style.get(key).and_then(|v| vml_length(v)).filter(|v| *v > 0);
-        let size = EmuSize::new(length("width")?, length("height")?);
+        let (width, height) = (length("width")?, length("height")?);
         let (media, _) = self.media(rels, rattr(data, "id")?)?;
-        Some(FlowRunKind::Picture { media, size, look: ibis_doc_model::PictureLook::default() })
+        let look = ibis_doc_model::PictureLook::default();
+        if let Some(mut anchor) = vml_floating_anchor(&style, (0, 0)) {
+            let wrap = child(shape, "wrap");
+            anchor.wrap = match wrap.and_then(|w| w.attribute("type")) {
+                Some("square") => "square",
+                Some("tight") => "tight",
+                Some("through") => "through",
+                Some("topAndBottom") => "topAndBottom",
+                _ => "none",
+            }.to_string();
+            anchor.wrap_text = wrap.and_then(|w| w.attribute("side")).and_then(|side| match side {
+                "both" => Some("bothSides".to_string()),
+                "largest" | "left" | "right" => Some(side.to_string()),
+                _ => None,
+            });
+            let distance = |key| length(key).unwrap_or_default();
+            anchor.dist_l = distance("mso-wrap-distance-left");
+            anchor.dist_r = distance("mso-wrap-distance-right");
+            anchor.dist_t = distance("mso-wrap-distance-top");
+            anchor.dist_b = distance("mso-wrap-distance-bottom");
+            let frame = EmuRect::new(anchor.offset_x, anchor.offset_y, width, height);
+            let id = ShapeId(self.new_id() as u64);
+            return Some(FlowRunKind::Shape(Box::new(Self::picture_shape(media, &look, id, frame, Some(anchor)))));
+        }
+        Some(FlowRunKind::Picture { media, size: EmuSize::new(width, height), look })
     }
 
     fn vml_shape(&mut self, pict: Node) -> Option<FlowRunKind> {
@@ -3220,18 +3247,7 @@ fn parse_floating_anchor(holder: Node) -> Option<ibis_doc_model::FloatingAnchor>
             };
         }
         // Where it is: in the text, or at a place on the page (`position:absolute`).
-        let floating = (style.get("position").map(String::as_str) == Some("absolute")).then(|| ibis_doc_model::FloatingAnchor {
-            offset_x: length("margin-left").unwrap_or(0) + line_origin.0,
-            offset_y: length("margin-top").unwrap_or(0) + line_origin.1,
-            relative_h: style.get("mso-position-horizontal-relative").cloned().unwrap_or_else(|| "margin".to_string()),
-            relative_v: match style.get("mso-position-vertical-relative").map(String::as_str) {
-                Some("text") | None => "paragraph".to_string(),
-                Some(v) => v.to_string(),
-            },
-            wrap: "none".to_string(),
-            behind_doc: style.get("z-index").and_then(|z| z.trim().parse::<i64>().ok()).is_some_and(|z| z < 0),
-            ..Default::default()
-        });
+        let floating = vml_floating_anchor(&style, line_origin);
         let frame = EmuRect::new(floating.as_ref().map_or(0, |f| f.offset_x), floating.as_ref().map_or(0, |f| f.offset_y), width, height);
         let id = ShapeId(self.new_id() as u64);
         let shape = match (name, &stroke) {
@@ -5742,6 +5758,22 @@ fn vml_spt_preset(spt: u32) -> Option<&'static str> {
         187 => "star4",
         188 => "doubleWave",
         _ => return None,
+    })
+}
+
+fn vml_floating_anchor(style: &std::collections::HashMap<String, String>, line_origin: (i64, i64)) -> Option<ibis_doc_model::FloatingAnchor> {
+    let length = |key: &str| style.get(key).and_then(|v| vml_length(v));
+    (style.get("position").map(String::as_str) == Some("absolute")).then(|| ibis_doc_model::FloatingAnchor {
+        offset_x: length("margin-left").unwrap_or(0) + line_origin.0,
+        offset_y: length("margin-top").unwrap_or(0) + line_origin.1,
+        relative_h: style.get("mso-position-horizontal-relative").cloned().unwrap_or_else(|| "margin".to_string()),
+        relative_v: match style.get("mso-position-vertical-relative").map(String::as_str) {
+            Some("text") | None => "paragraph".to_string(),
+            Some(v) => v.to_string(),
+        },
+        wrap: "none".to_string(),
+        behind_doc: style.get("z-index").and_then(|z| z.trim().parse::<i64>().ok()).is_some_and(|z| z < 0),
+        ..Default::default()
     })
 }
 

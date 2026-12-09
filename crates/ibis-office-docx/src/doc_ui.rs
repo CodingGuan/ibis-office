@@ -1592,9 +1592,7 @@ impl BaseEditor {
             });
         }
 
-        // Word's marks follow its language: Japanese Word shows a paragraph end as ↵ and a line break as ↓ (Windows and Mac alike), the other
-        // languages ¶ and ↵ (#116).
-        let (paragraph_glyph, line_break_glyph) = mark_glyphs(crate::shell::i18n::language() == crate::shell::i18n::Language::Japanese);
+        let (paragraph_glyph, line_break_glyph) = MARK_GLYPHS;
         let page_break_label = crate::shell::i18n::text("docx.marks.page-break");
         let column_break_label = crate::shell::i18n::text("docx.marks.column-break");
         canvas(
@@ -1820,10 +1818,8 @@ impl BaseEditor {
     }
 }
 
-/// The glyphs of a paragraph's end and of a line break: Japanese Word shows ↵ and ↓, the other languages ¶ and ↵ (#116).
-pub(crate) fn mark_glyphs(japanese: bool) -> (&'static str, &'static str) {
-    if japanese { ("\u{21b5}", "\u{2193}") } else { ("\u{b6}", "\u{21b5}") }
-}
+/// Paragraph-end and manual line-break marks shared by all interface languages.
+pub(crate) const MARK_GLYPHS: (&str, &str) = ("↵", "↓");
 
 /// A formatting mark's glyph shaped at `size_px`.
 fn shape_mark(window: &mut Window, font: &Font, glyph: &str, size_px: f32, color: Hsla) -> ShapedLine {

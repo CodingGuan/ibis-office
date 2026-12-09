@@ -124,6 +124,24 @@ fn wmf(records: &[Vec<u8>]) -> Vec<u8> {
     v
 }
 
+#[test]
+fn wmf_formula_text_uses_and_advances_the_current_position() {
+    // Equation Editor uses TA_BASELINE | TA_UPDATECP, with zero reference
+    // coordinates and an explicit advance in each ExtTextOut record.
+    let text = [0, 0, 0, 0, 1, 0, 0, 0, b'x', 0, 12, 0];
+    let data = wmf(&[
+        wmf_record(0x020B, &[0, 0, 0, 0]),
+        wmf_record(0x020C, &[100, 0, 100, 0]),
+        wmf_record(0x012E, &[25, 0]),
+        wmf_record(0x0214, &[30, 0, 15, 0]),
+        wmf_record(0x0A32, &text),
+        wmf_record(0x0A32, &text),
+    ]);
+    let svg = wmf_to_svg(&data).expect("drawn");
+    assert!(svg.contains("x=\"15\" y=\"30\""), "{svg}");
+    assert!(svg.contains("x=\"27\" y=\"30\""), "{svg}");
+}
+
 // 日本語 and the face "ＭＳ ゴシック" in Shift_JIS.
 const NIHONGO_SJIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
 const FACE_SJIS: [u8; 13] = [0x82, 0x6C, 0x82, 0x72, 0x20, 0x83, 0x53, 0x83, 0x56, 0x83, 0x62, 0x83, 0x4E];

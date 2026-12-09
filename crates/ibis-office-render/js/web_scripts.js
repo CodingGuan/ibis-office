@@ -114,6 +114,20 @@ export const verticalFn = async (font, ch, size, color, sideways, scale) => {
 // back as the canvas gives them (straight RGBA). A promise of `{ width, height, data }`; it rejects where the browser cannot (the page then decodes as it did).
 export const shrinkFn = async (bytes, mime, width, height) => {
   const blob = new Blob([bytes], { type: mime });
+  if (mime === 'image/svg+xml') {
+    const url = URL.createObjectURL(blob);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0, width, height);
+      return { width, height, data: context.getImageData(0, 0, width, height).data };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
   const bitmap = await createImageBitmap(blob, { resizeWidth: width, resizeHeight: height, resizeQuality: 'high', imageOrientation: 'none' });
   const w = bitmap.width;
   const h = bitmap.height;

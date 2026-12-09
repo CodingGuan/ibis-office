@@ -811,7 +811,9 @@ impl Player {
         // The page's own turn adds to the font's.
         font.angle -= matrix[1].atan2(matrix[0]).to_degrees();
         let align = self.dc.text_align;
-        let (x, y) = self.point(f64::from(rx), f64::from(ry));
+        // TA_UPDATECP uses the logical current position instead of the record's reference point.
+        let reference = if align & 1 != 0 { self.dc.cur } else { (f64::from(rx), f64::from(ry)) };
+        let (x, y) = self.point(reference.0, reference.1);
         let scale_x = (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt();
         let vertical = match align & 24 {
             8 => -crate::svg::font_metrics(&self.dc.font.face, font.bold, font.italic).1 * font.size,
@@ -844,6 +846,9 @@ impl Player {
         let color = self.dc.text_color;
         self.canvas.grow(&IDENTITY, &[(x, y)]);
         self.canvas.text(&IDENTITY, clip, &xs, y + vertical, (x, y), &text, &font, color, 1.0, anchor);
+        if align & 1 != 0 && align & 6 == 0 {
+            self.dc.cur.0 += dx.iter().sum::<f64>();
+        }
     }
 
     fn place_dib(&mut self, r: &[u8], dest: (f64, f64, f64, f64), info_at: usize, bits_at: usize, source: Option<(i32, i32, i32, i32)>, rop: u32) {

@@ -29,8 +29,7 @@ fn empty_emf() -> Vec<u8> {
 /// A Word document with `media` in it and a paragraph with a VML picture whose `v:imagedata` names it, in `style`
 /// (`imagedata` is the element, with `{rid}` for the relationship the media got).
 fn docx_with(media: (&str, &[u8], &str), imagedata: &str, style: &str) -> Vec<u8> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing");
-    let mut package = Package::open(std::fs::read(root.join("docx-paste-source.docx")).unwrap()).unwrap();
+    let mut package = Package::open(ibis_formats::blank_file(ibis_formats::Kind::Document).unwrap()).unwrap();
     let (name, bytes, content_type) = media;
     let part = format!("word/media/{name}");
     package.set_bytes(&part, bytes.to_vec());
@@ -65,26 +64,14 @@ fn pictures(data: &[u8]) -> Vec<(EmuSize, MediaFormat)> {
         .collect()
 }
 
-/// The pictures a document has besides those of the file it is made from (it has one of its own).
-fn added(data: &[u8], media: (&str, &[u8], &str)) -> Vec<(EmuSize, MediaFormat)> {
-    let mut base = pictures(&docx_with(media, "", ""));
-    let mut all = pictures(data);
-    for own in base.drain(..) {
-        let at = all.iter().position(|p| *p == own).expect("the file's own picture stays");
-        all.remove(at);
-    }
-    all
-}
-
 /// A VML picture in the text is a picture of the size its style gives, whatever the format of its part (a bitmap, or
 /// a metafile as Word keeps a table pasted in from Excel).
 #[test]
 fn a_vml_picture_in_the_text_is_a_picture_of_its_styles_size() {
-    if !fixtures_present() { return; }
     for (media, format) in [(("probe.png", PNG, "image/png"), MediaFormat::Png), (("probe.emf", empty_emf().leak() as &[u8], "image/x-emf"), MediaFormat::Emf)] {
         let name = media.0;
         let data = docx_with(media, r#"<v:imagedata r:id="{rid}" o:title=""/>"#, "width:450.75pt;height:258.75pt");
-        let found = added(&data, media);
+        let found = pictures(&data);
         assert_eq!(found.len(), 1, "{name}: one picture");
         assert_eq!(found[0].0, EmuSize::new(5_724_525, 3_286_125), "{name}: 450.75 pt by 258.75 pt");
         assert_eq!(found[0].1, format, "{name}: its format");
@@ -95,15 +82,34 @@ fn a_vml_picture_in_the_text_is_a_picture_of_its_styles_size() {
 /// with no width or height, and one that names a relationship that is not there.
 #[test]
 fn a_vml_picture_at_a_place_of_its_own_with_no_size_or_with_no_part_is_not_one_in_the_text() {
-    if !fixtures_present() { return; }
     let png = ("probe.png", PNG, "image/png");
     for (what, style) in [("absolute", "position:absolute;width:100pt;height:50pt"), ("no size", "margin-left:3pt"), ("no height", "width:100pt")] {
-        assert!(added(&docx_with(png, r#"<v:imagedata r:id="{rid}"/>"#, style), png).is_empty(), "{what}");
+        assert!(pictures(&docx_with(png, r#"<v:imagedata r:id="{rid}"/>"#, style)).is_empty(), "{what}");
     }
-    assert!(added(&docx_with(png, r#"<v:imagedata r:id="rId404"/>"#, "width:10pt;height:10pt"), png).is_empty(), "a relationship that is not there");
+    assert!(pictures(&docx_with(png, r#"<v:imagedata r:id="rId404"/>"#, "width:10pt;height:10pt")).is_empty(), "a relationship that is not there");
 }
 
-/// The company's own test files this file reads (`test/<folder>`): in a tree that has none of them the tests say so and end (`ibis_doc_model::test_fixture`, GitHub issue #348).
-fn fixtures_present() -> bool {
-    ["editing"].iter().all(|f| ibis_doc_model::test_fixture::folder(f).is_some())
+#[test]
+fn an_absolute_vml_picture_retains_its_media_and_wrap() {
+    let data = docx_with(
+        ("probe.png", PNG, "image/png"),
+        r#"<v:imagedata r:id="{rid}"/><w10:wrap xmlns:w10="urn:schemas-microsoft-com:office:word" type="square"/>"#,
+        "position:absolute;margin-left:12pt;margin-top:-6pt;width:100pt;height:50pt;mso-wrap-distance-left:9pt",
+    );
+    let presentation = ibis_formats::read(&data).unwrap();
+    let Block::Paragraph(paragraph) = &presentation.flow.as_ref().unwrap().body[0] else {
+        panic!("expected the inserted paragraph");
+    };
+    let shape = paragraph.runs.iter().find_map(|run| match &run.kind {
+        FlowRunKind::Shape(shape) => Some(shape),
+        _ => None,
+    }).expect("floating shape");
+    let ibis_doc_model::ShapeKind::Picture(picture) = &shape.kind else {
+        panic!("expected a picture");
+    };
+    assert_eq!(presentation.media(picture.media).unwrap().format, MediaFormat::Png);
+    let anchor = shape.floating.as_ref().expect("floating anchor");
+    assert_eq!((anchor.offset_x, anchor.offset_y), (152_400, -76_200));
+    assert_eq!(anchor.wrap, "square");
+    assert_eq!(anchor.dist_l, 114_300);
 }

@@ -421,17 +421,22 @@ impl Preload {
             let mut state = self.lock();
             (state.target_under_pressure(media), state.shown.get(&media).copied())
         };
-        // Where the browser can resize as it decodes, it is asked to (a JPEG or a PNG shown smaller than it is), and the draw comes again when it is made; else the decode here.
+        // WMF text needs the browser's font fallback. The WASM SVG renderer has no system fonts.
         #[cfg(target_family = "wasm")]
-        if let (Some(target), Some((encoding, bytes))) = (target, source.as_ref()) {
+        if let Some((encoding, bytes)) = source.as_ref() {
+            let wmf_text = matches!(encoding, Encoding::Svg)
+                && bytes.windows(b"<text ".len()).any(|part| part == b"<text ")
+                && self.shared.media.iter().any(|item| item.id == media && item.format == MediaFormat::Wmf);
             let mime = match encoding {
+                Encoding::Svg if wmf_text => Some("image/svg+xml"),
                 Encoding::Jpeg => Some("image/jpeg"),
                 Encoding::Png => Some("image/png"),
                 // A GIF of one frame is one picture for the browser; a GIF that plays is shrunk frame by frame (`decode_at`).
                 Encoding::Gif if gif_frame_count(bytes) == 1 => Some("image/gif"),
                 _ => None,
             };
-            if let Some(mime) = mime
+            let browser_target = if wmf_text { shown.or(target).map(|(w, h)| (w.clamp(1, 8192), h.clamp(1, 8192))) } else { target };
+            if let (Some(mime), Some(target)) = (mime, browser_target)
                 && !self.lock().shrink_failed.contains(&media)
             {
                 record_decode(self.lock().natural_size(media), Some(target));

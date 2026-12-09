@@ -4,12 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [[ "${1:-}" == "--help" && $# -eq 1 ]]; then
-  echo "Usage: PORT=8080 scripts/start-web.sh"
+  echo "Usage: PORT=8080 scripts/start-web.sh [--build-only]"
   echo "Build the browser release from local source and serve it on localhost."
   exit 0
 fi
-if [[ $# -ne 0 ]]; then
-  echo "Usage: PORT=8080 scripts/start-web.sh" >&2
+build_only=false
+if [[ "${1:-}" == "--build-only" && $# -eq 1 ]]; then
+  build_only=true
+elif [[ $# -ne 0 ]]; then
+  echo "Usage: PORT=8080 scripts/start-web.sh [--build-only]" >&2
   exit 2
 fi
 
@@ -21,7 +24,8 @@ for command in git rustup cargo node npm python3 unzip; do
 done
 
 port="${PORT:-8080}"
-python3 - "$port" <<'PY'
+if ! "$build_only"; then
+  python3 - "$port" <<'PY'
 import socket
 import sys
 
@@ -36,6 +40,7 @@ except ValueError:
 except OSError as error:
     sys.exit(f"Cannot listen on 127.0.0.1:{port}: {error}. Set PORT to a free port.")
 PY
+fi
 
 # Initialize missing submodules without changing the checked-out local revisions.
 submodules=$(git submodule status)
@@ -62,5 +67,8 @@ fi
 
 npm ci
 bash scripts/build-web.sh --release
+if "$build_only"; then
+  exit 0
+fi
 echo "Open http://localhost:$port/ (press Ctrl+C to stop)."
 exec python3 -m http.server "$port" --bind 127.0.0.1 --directory www
