@@ -1127,6 +1127,7 @@ fn read_with_layout(
         show_vert_border: val_bool(dt, "showVertBorder").unwrap_or(true),
         show_outline: val_bool(dt, "showOutline").unwrap_or(true),
         show_keys: val_bool(dt, "showKeys").unwrap_or(false),
+        border: shape_props(child(dt, "spPr"), colors).1,
     });
     let pivot_source = child(space, "pivotSource")
         .or_else(|| child(chart, "pivotSource"))

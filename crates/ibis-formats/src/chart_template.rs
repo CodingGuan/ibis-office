@@ -543,5 +543,5 @@ pub fn apply_chart_template(target: &mut Chart, template: &Chart) {
     target.plot_background = template.plot_background.clone();
     target.disp_blanks_as = template.disp_blanks_as;
     target.plot_vis_only = template.plot_vis_only;
-    target.data_table = template.data_table;
+    target.data_table = template.data_table.clone();
 }

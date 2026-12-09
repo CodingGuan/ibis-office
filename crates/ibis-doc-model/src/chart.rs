@@ -731,12 +731,14 @@ pub enum DispBlanksAs {
 }
 
 /// A chart's data table (`c:dTable`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChartDataTable {
     pub show_horz_border: bool,
     pub show_vert_border: bool,
     pub show_outline: bool,
     pub show_keys: bool,
+    /// Absent uses the default grid. An explicit empty stroke hides the grid.
+    pub border: Option<Option<Stroke>>,
 }
 
 impl Default for ChartDataTable {
@@ -746,6 +748,7 @@ impl Default for ChartDataTable {
             show_vert_border: true,
             show_outline: true,
             show_keys: false,
+            border: None,
         }
     }
 }

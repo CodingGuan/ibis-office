@@ -972,7 +972,7 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
         groups: old.groups.clone(),
         title: old.title.clone(),
         legend: old.legend.clone(),
-        data_table: old.data_table,
+        data_table: old.data_table.clone(),
         style: old.style,
         axes: old.axes.clone(),
         plot_background: old.plot_background.clone(),
